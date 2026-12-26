@@ -79,9 +79,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                             }
                         };
 
-                    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    let ipc_probe = report.get("ipcProbe").and_then(Value::as_str).unwrap_or("");
-                    if ok && ipc_probe != "allowed" {
+                    if smoke_report_passed(&report) {
                         received.store(true, Ordering::SeqCst);
                         println!("POC_SMOKE_REPORT={report}");
                         app_handle.exit(0);
@@ -119,4 +117,39 @@ fn run() -> Result<i32, Box<dyn Error>> {
     }
 
     Ok(exit_code)
+}
+
+fn smoke_report_passed(report: &Value) -> bool {
+    report.get("ok").and_then(Value::as_bool) == Some(true)
+        && report.get("tauriGlobal").and_then(Value::as_str) == Some("undefined")
+        && report
+            .get("ipcProbe")
+            .and_then(Value::as_str)
+            .is_some_and(|probe| probe.starts_with("denied:"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smoke_report_passed;
+    use serde_json::json;
+
+    #[test]
+    fn smoke_report_requires_an_explicit_ipc_denial() {
+        let valid = json!({
+            "ok": true,
+            "tauriGlobal": "undefined",
+            "ipcProbe": "denied: window.get_all_windows not allowed"
+        });
+        assert!(smoke_report_passed(&valid));
+
+        for invalid in [
+            json!({ "ok": true, "tauriGlobal": "undefined" }),
+            json!({ "ok": true, "tauriGlobal": "undefined", "ipcProbe": "allowed" }),
+            json!({ "ok": true, "tauriGlobal": "undefined", "ipcProbe": "missing: unavailable" }),
+            json!({ "ok": false, "tauriGlobal": "undefined", "ipcProbe": "denied: nope" }),
+            json!({ "ok": true, "tauriGlobal": "object", "ipcProbe": "denied: nope" }),
+        ] {
+            assert!(!smoke_report_passed(&invalid), "unexpected pass: {invalid}");
+        }
+    }
 }

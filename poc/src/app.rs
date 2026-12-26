@@ -10,7 +10,7 @@ use laravel::http::{IntoResponse, Json, Response};
 use laravel::prelude::*;
 use laravel::view::Html;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Notify, mpsc::UnboundedSender};
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -59,18 +59,24 @@ const POC_JS: &str = r#"(() => {
       report.title = document.title;
     }
 
-    if (smoke && window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
-      try {
-        await window.__TAURI_INTERNALS__.invoke("plugin:window|get_all_windows");
-        report.ipcProbe = "allowed";
-      } catch (error) {
-        report.ipcProbe = "denied: " + String(error);
+    if (smoke) {
+      if (!window.__TAURI_INTERNALS__ || typeof window.__TAURI_INTERNALS__.invoke !== "function") {
+        report.ipcProbe = "missing: window.__TAURI_INTERNALS__.invoke is unavailable";
+      } else {
+        try {
+          await window.__TAURI_INTERNALS__.invoke("plugin:window|get_all_windows");
+          report.ipcProbe = "allowed";
+        } catch (error) {
+          report.ipcProbe = "denied: " + String(error);
+        }
       }
     }
 
     report.ok = report.fetchOk === true
       && report.tauriGlobal === "undefined"
-      && report.ipcProbe !== "allowed";
+      && report.tauriInternals === "object"
+      && typeof report.ipcProbe === "string"
+      && report.ipcProbe.startsWith("denied:");
 
     if (smoke) {
       await fetch("/__poc__/report", {
@@ -89,6 +95,14 @@ const POC_JS: &str = r#"(() => {
 /// variables cannot accidentally change the POC's security posture. A fresh
 /// application key is generated for every application instance.
 pub fn configure(base_url: &str, reports: UnboundedSender<Value>) -> ApplicationBuilder {
+    configure_with_slow_signal(base_url, reports, Arc::new(Notify::new()))
+}
+
+pub(crate) fn configure_with_slow_signal(
+    base_url: &str,
+    reports: UnboundedSender<Value>,
+    slow_started: Arc<Notify>,
+) -> ApplicationBuilder {
     let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let env = Env::from_iter([
         ("APP_NAME", "Laravel Rust Tauri POC"),
@@ -112,7 +126,11 @@ pub fn configure(base_url: &str, reports: UnboundedSender<Value>) -> Application
                 route.get("/", index);
                 route.get("/poc.js", script);
                 route.get("/api/poc", api_poc);
-                route.get("/api/slow", slow);
+                let slow_started = Arc::clone(&slow_started);
+                route.get("/api/slow", move || {
+                    let slow_started = Arc::clone(&slow_started);
+                    async move { slow(slow_started).await }
+                });
                 route.post("/__poc__/report", move |Json(report): Json<Value>| {
                     let report_sender = Arc::clone(&report_sender);
                     async move {
@@ -146,7 +164,8 @@ async fn api_poc() -> Json<Value> {
     }))
 }
 
-async fn slow() -> Json<Value> {
+async fn slow(slow_started: Arc<Notify>) -> Json<Value> {
+    slow_started.notify_one();
     tokio::time::sleep(Duration::from_millis(300)).await;
     Json(json!({ "ok": true, "sleptMs": 300 }))
 }

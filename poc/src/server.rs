@@ -3,12 +3,13 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use url::Url;
 
 use crate::app;
@@ -155,6 +156,13 @@ pub struct StartedPoc {
 /// This is an async function; callers run it on `tauri::async_runtime` rather
 /// than creating a second Tokio runtime.
 pub async fn start_server(bound: BoundLoopback) -> Result<StartedPoc, ServerError> {
+    start_server_with_slow_signal(bound, Arc::new(Notify::new())).await
+}
+
+async fn start_server_with_slow_signal(
+    bound: BoundLoopback,
+    slow_started: Arc<Notify>,
+) -> Result<StartedPoc, ServerError> {
     let BoundLoopback {
         listener: std_listener,
         addr,
@@ -163,7 +171,7 @@ pub async fn start_server(bound: BoundLoopback) -> Result<StartedPoc, ServerErro
     } = bound;
 
     let (report_tx, report_rx) = mpsc::unbounded_channel();
-    let application = app::configure(&base_url, report_tx)
+    let application = app::configure_with_slow_signal(&base_url, report_tx, slow_started)
         .try_create()
         .map_err(|error| ServerError::Startup(error.to_string()))?;
     application
@@ -288,12 +296,16 @@ fn status_is_ok(response: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{BoundLoopback, ServerError, start_server, wait_for_ready};
+    use super::{
+        BoundLoopback, ServerError, start_server, start_server_with_slow_signal, wait_for_ready,
+    };
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
     use url::Url;
 
     struct TestResponse {
@@ -481,7 +493,10 @@ mod tests {
             let bound = BoundLoopback::bind().unwrap();
             let addr = bound.addr();
             let origin = bound.origin().clone();
-            let started = start_server(bound).await.unwrap();
+            let slow_started = Arc::new(Notify::new());
+            let started = start_server_with_slow_signal(bound, Arc::clone(&slow_started))
+                .await
+                .unwrap();
             let server = started.server;
             let _reports = started.reports;
 
@@ -492,7 +507,9 @@ mod tests {
             let slow_request = tauri::async_runtime::spawn(async move {
                 request(addr, "GET", "/api/slow", None, None, b"").await
             });
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+                .await
+                .expect("slow handler did not start before shutdown");
 
             let shutdown_started = Instant::now();
             server.shutdown().await.unwrap();

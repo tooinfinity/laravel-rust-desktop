@@ -28,7 +28,7 @@ database/session persistence, POS/inventory features, and a reusable crate API.
 ## Commands
 
 ```sh
-# Focused lifecycle/security tests (7 tests)
+# Focused lifecycle/security tests (8 tests)
 cargo test --manifest-path poc/Cargo.toml
 
 # Headless WebView smoke test; reports fetch/title/CSP/IPC evidence and exits.
