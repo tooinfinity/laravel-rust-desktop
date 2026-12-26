@@ -1,0 +1,12 @@
+[package]
+name = "laravel-rust-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop integration for Laravel Rust applications using Tauri"
+license = "MIT"
+repository = "https://github.com/tooinfinity/laravel-rust-desktop"
+readme = "README.md"
+keywords = ["laravel", "tauri", "desktop"]
+categories = ["gui"]
+
+[dependencies]
