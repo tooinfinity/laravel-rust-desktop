@@ -1,0 +1,26 @@
+[package]
+name = "laravel-rust-tauri-poc"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+description = "Feasibility POC: Laravel Rust served inside a Tauri 2 desktop app"
+
+[lib]
+name = "laravel_rust_tauri_poc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laravel-rust-tauri-poc"
+path = "src/main.rs"
+
+[dependencies]
+laravel-rust = { version = "=0.6.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "=2.13.1"
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+url = "2"
+
+[build-dependencies]
+tauri-build = "=2.8.1"
