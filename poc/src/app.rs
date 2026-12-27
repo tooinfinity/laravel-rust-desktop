@@ -95,13 +95,14 @@ const POC_JS: &str = r#"(() => {
 /// variables cannot accidentally change the POC's security posture. A fresh
 /// application key is generated for every application instance.
 pub fn configure(base_url: &str, reports: UnboundedSender<Value>) -> ApplicationBuilder {
-    configure_with_slow_signal(base_url, reports, Arc::new(Notify::new()))
+    configure_with_slow_signal(base_url, reports, Arc::new(Notify::new()), Vec::new())
 }
 
 pub(crate) fn configure_with_slow_signal(
     base_url: &str,
     reports: UnboundedSender<Value>,
     slow_started: Arc<Notify>,
+    extra_env: Vec<(String, String)>,
 ) -> ApplicationBuilder {
     let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let env = Env::from_iter([
@@ -120,6 +121,7 @@ pub(crate) fn configure_with_slow_signal(
     let reports = Arc::new(reports);
     Application::configure()
         .replace_env(env)
+        .with_envs(extra_env)
         .with_routing(move |routing, _| {
             let report_sender = Arc::clone(&reports);
             routing.routes(move |route| {
