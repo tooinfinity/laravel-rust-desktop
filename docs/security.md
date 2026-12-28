@@ -198,7 +198,7 @@ The index page sets:
 ### 5.11 Logging and error-message exposure
 
 - `LogGuard` is held for the backend lifetime and dropped only after confirmed shutdown termination.
-- Error types (`ServerError`, `ShutdownError`) return contextual messages but must not include `APP_KEY`, route internals, or stack traces.
+- Error types (`DesktopError`, `ShutdownError`) return contextual messages but must not include `APP_KEY`, route internals, or stack traces.
 - `AlreadyInstalled` (subscriber already present) degrades gracefully to the existing subscriber rather than failing startup — no fatal error that could leak state.
 
 **Requirement:** Audit log output for secret leakage before any production release (M12).

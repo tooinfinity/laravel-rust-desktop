@@ -270,7 +270,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle; process exit as final cutoff. |
 | Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. |
 | Async runtime compatibility | Compatible with Tauri's global multi-thread Tokio runtime; does not require `#[tokio::main]`. |
-| Testability | `wait_for_ready()` and `DesktopError` are independently testable; `DesktopServer::start` can be tested with `install_logging=false` to control process-global subscriber state (as the POC does). |
+| Testability | `wait_for_ready()` and `DesktopError` are independently testable; `DesktopServer::start`'s logging installation is an internal test seam (the POC's `install_logging` flag) and is not exposed through `DesktopConfig`. |
 
 ---
 

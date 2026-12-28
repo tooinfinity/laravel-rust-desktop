@@ -63,7 +63,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Graceful shutdown on Tauri exit | `laravel-rust-desktop` | `block_on(server.shutdown())` after `app.run_return()` returns. |
 | WebView navigation restriction to the loopback origin | `laravel-rust-desktop` (via Tauri `on_navigation`) | Exact-origin match; credentials/other ports/HTTPS/non-HTTP denied. |
 | Deny new WebView windows (popups) | `laravel-rust-desktop` (via Tauri `on_new_window`) | `NewWindowResponse::Deny`. |
-| Error types for startup and shutdown | `laravel-rust-desktop` | `Startup`, `Io`, `ShutdownTimeout`, unconfirmed-handle retention. |
+| Error types for startup and shutdown | `laravel-rust-desktop` | `DesktopError::{Io, Startup}`, `ShutdownError::{Server, Unconfirmed}`, unconfirmed-handle retention. |
 
 ### 3.2 Out of scope for v0.1.0 (deferred)
 
@@ -200,9 +200,9 @@ The POC proves steps 1–4, 6–9, and 10. Step 5 (`init_logging` + guard retent
 | Outcome | Handle consumed? | LogGuard dropped? | Caller action |
 |---------|------------------|-------------------|---------------|
 | Clean drain within deadline | Yes | Yes | None. |
-| Server error within deadline | Yes | Yes | Handle/report `ServerError`. |
-| Timeout, task aborts and terminates | Yes | Yes | Report `ShutdownTimeout`; retry optional. |
-| Double timeout (task stuck, non-yielding) | **No** — returned as `Unconfirmed` | **No** — retained | Retain handle, retry shutdown, or `process::exit` as final cutoff. |
+| Server error within deadline | Yes | Yes | Handle/report `DesktopError::Startup` via `ShutdownError::Server`. |
+| Timeout, task aborts and terminates | Yes | Yes | Report `ShutdownError::Server(DesktopError::Startup(...))` with a shutdown-timeout message; retry optional. |
+| Double timeout (task stuck, non-yielding) | **No** — returned as `Unconfirmed` | **No** — retained | Retain handle, retry shutdown, or `process::exit` as final cutoff (`ShutdownError::Unconfirmed`). |
 
 ### 11.3 What graceful shutdown does NOT do (documented gaps)
 
@@ -303,7 +303,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 │  ├─ DesktopServer   : bind 127.0.0.1:0 internally, configure, boot, start serving │
 │  ├─ ServerHandle    : own task + LogGuard, bounded shutdown                        │
 │  ├─ wait_for_ready  : GET /up polling                                             │
-│  └─ DesktopError    : Startup / Io / Shutdown / Unconfirmed                       │
+│  └─ DesktopError    : Io / Startup; ShutdownError: Server / Unconfirmed   │
 └──────────────┬────────────────────────────────────────────────┘
                │ serves Axum router (HTTP/1, loopback only)
                ▼
@@ -352,7 +352,7 @@ sequenceDiagram
         alt still stuck
             PKG-->>PKG: 16c. Unconfirmed: return ServerHandle; caller retains or process::exit
         else abort terminates
-            PKG->>PKG: 16d. Drop LogGuard; report ShutdownTimeout
+            PKG->>PKG: 16d. Drop LogGuard; report shutdown timeout (ShutdownError::Server)
         end
     end
 ```
