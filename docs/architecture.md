@@ -225,10 +225,19 @@ These are deferred capabilities (§13). The package must not claim it performs t
           let _ = e;
       }
       Err(ShutdownError::Unconfirmed { server, .. }) => {
-          // The task may still be running. Retry shutdown; a second unconfirmed
-          // result requires retaining `server` or calling process::exit as the
-          // final cutoff — do not discard the handle.
-          let _ = server.shutdown().await;
+          // The task may still be running. Retry shutdown; if it is still
+          // unconfirmed, retain the handle until process termination (or use
+          // process::exit as the final cutoff) — do not discard the handle.
+          match server.shutdown().await {
+              Ok(()) => {}
+              Err(ShutdownError::Server(e)) => {
+                  let _ = e;
+              }
+              Err(ShutdownError::Unconfirmed { server, .. }) => {
+                  std::mem::forget(server);
+                  std::process::exit(1);
+              }
+          }
       }
   }
   return Err(error.into());
