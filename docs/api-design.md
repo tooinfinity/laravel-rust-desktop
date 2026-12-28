@@ -38,7 +38,7 @@ The API does **not** provide:
 - Connection limits, idle timeout, body timeout/`408`, forced shutdown cutoff, background-task/tick/DB shutdown coordination (all unavailable from Laravel Rust 0.6.0 public APIs).
 - Authentication primitives, CSRF helpers, TLS, or Unix-domain socket support.
 - Mobile support or a `#[tokio::main]`-based runtime.
-- A persisted `APP_KEY` / cross-launch encrypted application state (v0.1.0 generates a fresh key per instance, supporting ephemeral state only).
+- A persisted `APP_KEY` / cross-launch encrypted application state (v0.1.0 generates a fresh key per instance; persistent encryption-dependent state is unsupported across launches, though ordinary unencrypted persistent storage may still work depending on the application's storage configuration).
 
 ---
 
@@ -72,7 +72,7 @@ pub struct DesktopConfig {
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
 - **Error behavior:** None (infallible struct). Validation of `extra_env` (rejecting any reserved key) happens inside `start()` and surfaces as `DesktopError::Startup`.
 
-> **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so v0.1.0 supports only **ephemeral application state** — persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output. If v0.1.0 is used for anything beyond ephemeral state, this limitation must be documented to consumers.
+> **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so **persistent encryption-dependent state is unsupported across launches** (persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches). Ordinary unencrypted persistent storage may still work, depending on the application's storage configuration. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output.
 
 > **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only `extra_env`; overrides of security-relevant values are deliberately not exposed. Any variables passed through `extra_env` remain caller-responsible.
 

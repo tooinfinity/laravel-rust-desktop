@@ -253,7 +253,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 | Bind address / port | Package | `127.0.0.1:0` fixed; non-loopback rejected | Implemented (POC pattern) |
 | `APP_URL` | Package | Derived from bound port, set before `try_create()` | Implemented (POC pattern) |
 | `APP_ENV`, `APP_DEBUG` | Package (fixed) | `production`/`false`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
-| `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — ephemeral state only; no cross-launch key persistence |
+| `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — persistent encryption-dependent state unsupported across launches; no cross-launch key persistence |
 | Cache/session/queue | Package | In-memory drivers | Implemented (POC pattern) |
 | Logging channel/level | Package (fixed) | `stderr`/`warn` via `init_logging()`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
 | Health path | Laravel Rust | `/up` compiled into router | Consumed by package |
@@ -275,7 +275,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - WebView loads the loopback origin; navigation restricted to exact origin; popups denied.
 - Two-phase bounded graceful shutdown with unconfirmed-handle retention.
 - `LogGuard` held for backend lifetime; degraded `AlreadyInstalled` path.
-- Isolated environment; fresh `APP_KEY` per instance (ephemeral state only — not suitable for persistent encrypted data across launches); no ambient `.env` leakage.
+- Isolated environment; fresh `APP_KEY` per instance (persistent encryption-dependent state unsupported across launches; ordinary unencrypted persistent storage may still work depending on application storage configuration); no ambient `.env` leakage.
 - Error types for startup/shutdown; `ServerHandle` self-consuming `shutdown()`.
 
 ### Deferred (post-v0.1.0)
@@ -283,7 +283,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - Connection limits, idle timeout, request-body timeout/`408`, forced shutdown cutoff — require Laravel Rust public server-lifecycle APIs.
 - Background-task tracking, shutdown ticks, `Host::Server` context, database pool shutdown — private in Laravel Rust 0.6.0.
 - Concrete authentication mechanism for local API endpoints.
-- Persisted `APP_KEY` / cross-launch encrypted application state — v0.1.0 generates a fresh key per instance, so encrypted data does not survive a restart.
+- Persisted `APP_KEY` / cross-launch encrypted application state — v0.1.0 generates a fresh key per instance, so encryption-dependent data does not survive a restart (ordinary unencrypted persistent storage may still work depending on application storage configuration).
 - Mobile, WebView2/WKWebView verification, packaging/updater, tray, notifications.
 - Unix-domain socket binding.
 
