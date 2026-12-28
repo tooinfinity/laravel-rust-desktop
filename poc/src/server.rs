@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
+use laravel::foundation::{LogGuard, LoggingError};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,7 +15,13 @@ use url::Url;
 
 use crate::app;
 
-/// How long shutdown waits for in-flight requests before reporting failure.
+/// Per-phase shutdown deadline.
+///
+/// The graceful-shutdown phase and the forced-cancellation phase each get up
+/// to this much time, so the worst-case total shutdown time is
+/// `2 * SHUTDOWN_TIMEOUT`. A task stuck in non-yielding synchronous work may
+/// not reach a cancellation point even after `abort()`, so cancellation cannot
+/// always be confirmed within the deadline.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Errors returned while starting or shutting down the POC server.
@@ -32,8 +39,9 @@ impl fmt::Display for ServerError {
             Self::Startup(error) => write!(f, "Laravel startup failed: {error}"),
             Self::ShutdownTimeout => write!(
                 f,
-                "server did not finish graceful shutdown within {} ms",
-                SHUTDOWN_TIMEOUT.as_millis()
+                "server did not finish shutdown within the per-phase deadline of {} ms (graceful shutdown plus forced cancellation, worst case {} ms)",
+                SHUTDOWN_TIMEOUT.as_millis(),
+                (SHUTDOWN_TIMEOUT.as_millis() * 2)
             ),
         }
     }
@@ -44,6 +52,42 @@ impl std::error::Error for ServerError {}
 impl From<io::Error> for ServerError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+/// Errors returned by [`ServerHandle::shutdown`].
+#[derive(Debug)]
+pub enum ShutdownError {
+    /// Shutdown failed after the server task's termination was confirmed.
+    Server(ServerError),
+    /// Both shutdown deadlines elapsed before termination could be confirmed.
+    ///
+    /// The returned [`ServerHandle`] still owns the server task and its logging
+    /// guard. Callers must retain the handle or retry `shutdown` on it; dropping
+    /// the handle detaches the potentially still-running task.
+    Unconfirmed {
+        error: ServerError,
+        server: Box<ServerHandle>,
+    },
+}
+
+impl fmt::Display for ShutdownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(error) => error.fmt(f),
+            Self::Unconfirmed { error, .. } => write!(
+                f,
+                "{error}; server task termination could not be confirmed and the caller still owns the handle"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShutdownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Server(error) | Self::Unconfirmed { error, .. } => Some(error),
+        }
     }
 }
 
@@ -104,12 +148,23 @@ impl BoundLoopback {
 }
 
 /// A running Laravel Rust server task owned by Tauri's async runtime.
+///
+/// The handle owns the logging [`LogGuard`] for the entire backend lifetime
+/// and the server [`JoinHandle`] until [`shutdown`](Self::shutdown) consumes it.
+/// If shutdown cannot confirm task termination, [`ShutdownError::Unconfirmed`]
+/// returns the still-owned handle so the caller explicitly decides to retain
+/// or retry it. Dropping that returned handle would detach the task and drop
+/// the logging guard; a task stuck in non-yielding synchronous work cannot be
+/// forced to terminate, so process exit is the only remaining cutoff.
+#[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
     base_url: String,
     origin: Url,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tauri::async_runtime::JoinHandle<io::Result<()>>>,
+    log_guard: Option<LogGuard>,
+    abort_requested: bool,
 }
 
 impl ServerHandle {
@@ -126,20 +181,95 @@ impl ServerHandle {
     }
 
     /// Stops accepting connections and waits for in-flight requests to drain.
-    pub async fn shutdown(mut self) -> Result<(), ServerError> {
+    ///
+    /// The shutdown signal is sent to the server task and the task is awaited
+    /// in two phases, each bounded by [`SHUTDOWN_TIMEOUT`]:
+    ///
+    /// 1. Graceful shutdown — the task is awaited as it drains in-flight
+    ///    requests.
+    /// 2. Forced cancellation — if phase 1 times out, the task is aborted and
+    ///    awaited again as it reaches cancellation points.
+    ///
+    /// The worst-case total is `2 * SHUTDOWN_TIMEOUT`. A task stuck in
+    /// non-yielding synchronous work may not reach a cancellation point even
+    /// after `abort()`, so cancellation cannot always be confirmed.
+    ///
+    /// On success or on any error where termination is confirmed, the logging
+    /// guard is dropped and the handle is consumed. On a double timeout,
+    /// [`ShutdownError::Unconfirmed`] is returned with the still-owned
+    /// [`ServerHandle`], retaining both the task handle and the logging guard.
+    /// Callers must retain that handle or retry `shutdown` on it; dropping it
+    /// detaches the task.
+    ///
+    /// Shutdown consumes the handle so a caller cannot accidentally drop it
+    /// after an unconfirmed attempt. Retrying shutdown on the returned handle
+    /// is safe.
+    pub async fn shutdown(self) -> Result<(), ShutdownError> {
+        self.shutdown_with_timeout(SHUTDOWN_TIMEOUT).await
+    }
+
+    async fn shutdown_with_timeout(mut self, timeout: Duration) -> Result<(), ShutdownError> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
 
-        let Some(task) = self.task.take() else {
+        let Some(mut task) = self.task.take() else {
+            drop(self.log_guard.take());
             return Ok(());
         };
 
-        match tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => Err(ServerError::Io(error)),
-            Ok(Err(error)) => Err(ServerError::Startup(format!("server task failed: {error}"))),
-            Err(_) => Err(ServerError::ShutdownTimeout),
+        // Phase 1: graceful shutdown within the deadline.
+        match tokio::time::timeout(timeout, &mut task).await {
+            Ok(Ok(Ok(()))) => {
+                drop(self.log_guard.take());
+                return Ok(());
+            }
+            Ok(Ok(Err(error))) => {
+                drop(self.log_guard.take());
+                return Err(ShutdownError::Server(ServerError::Io(error)));
+            }
+            Ok(Err(_)) if self.abort_requested => {
+                // A previous shutdown attempt already aborted the task, and it
+                // has now terminated. Confirmed cancellation is expected here.
+                drop(self.log_guard.take());
+                return Ok(());
+            }
+            Ok(Err(error)) => {
+                drop(self.log_guard.take());
+                return Err(ShutdownError::Server(ServerError::Startup(format!(
+                    "server task failed: {error}"
+                ))));
+            }
+            Err(_) => {}
+        }
+
+        // Phase 2: forced cancellation, bounded by a second deadline. The
+        // graceful-shutdown wait is bounded by `timeout`; this cancellation
+        // wait is bounded by a second `timeout` so the advertised shutdown
+        // bound is a guaranteed upper bound (2 * timeout in the worst case).
+        self.abort_requested = true;
+        task.abort();
+        match tokio::time::timeout(timeout, &mut task).await {
+            Ok(_) => {
+                // The task terminated (cancelled, completed, or errored) after
+                // the forced abort. Termination is confirmed, so release the
+                // logging guard. The shutdown exceeded the graceful deadline,
+                // so report a timeout.
+                drop(self.log_guard.take());
+                Err(ShutdownError::Server(ServerError::ShutdownTimeout))
+            }
+            Err(_) => {
+                // Cancellation still not confirmed within the second deadline.
+                // The task may still be running (e.g. stuck in non-yielding
+                // synchronous work). Do not drop the logging guard while the
+                // task may still be running; return ownership of the handle so
+                // the caller cannot drop it implicitly.
+                self.task = Some(task);
+                Err(ShutdownError::Unconfirmed {
+                    error: ServerError::ShutdownTimeout,
+                    server: Box::new(self),
+                })
+            }
         }
     }
 }
@@ -156,12 +286,14 @@ pub struct StartedPoc {
 /// This is an async function; callers run it on `tauri::async_runtime` rather
 /// than creating a second Tokio runtime.
 pub async fn start_server(bound: BoundLoopback) -> Result<StartedPoc, ServerError> {
-    start_server_with_slow_signal(bound, Arc::new(Notify::new())).await
+    start_server_with_slow_signal(bound, Arc::new(Notify::new()), Vec::new(), true).await
 }
 
 async fn start_server_with_slow_signal(
     bound: BoundLoopback,
     slow_started: Arc<Notify>,
+    extra_env: Vec<(String, String)>,
+    install_logging: bool,
 ) -> Result<StartedPoc, ServerError> {
     let BoundLoopback {
         listener: std_listener,
@@ -171,13 +303,31 @@ async fn start_server_with_slow_signal(
     } = bound;
 
     let (report_tx, report_rx) = mpsc::unbounded_channel();
-    let application = app::configure_with_slow_signal(&base_url, report_tx, slow_started)
-        .try_create()
-        .map_err(|error| ServerError::Startup(error.to_string()))?;
+    let application =
+        app::configure_with_slow_signal(&base_url, report_tx, slow_started, extra_env)
+            .try_create()
+            .map_err(|error| ServerError::Startup(error.to_string()))?;
     application
         .boot()
         .await
         .map_err(|error| ServerError::Startup(error.to_string()))?;
+
+    // Initialize logging through the public Laravel Rust API and retain the
+    // guard for the entire backend lifetime. If a tracing subscriber is
+    // already installed in the process (for example by a test harness),
+    // `init_logging` reports `AlreadyInstalled`: logging still reaches that
+    // subscriber, this server simply does not own the guard. Tests can disable
+    // installation so the single logging test controls process-global state.
+    let log_guard = if install_logging {
+        match application.init_logging() {
+            Ok(guard) => Some(guard),
+            Err(LoggingError::AlreadyInstalled) => None,
+            Err(error) => return Err(ServerError::Startup(error.to_string())),
+        }
+    } else {
+        None
+    };
+
     let router = application.into_router();
 
     let listener = TcpListener::from_std(std_listener)?;
@@ -200,6 +350,8 @@ async fn start_server_with_slow_signal(
             origin,
             shutdown: Some(shutdown_tx),
             task: Some(task),
+            log_guard,
+            abort_requested: false,
         },
         reports: report_rx,
     })
@@ -295,17 +447,20 @@ fn status_is_ok(response: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{
-        BoundLoopback, ServerError, start_server, start_server_with_slow_signal, wait_for_ready,
+        BoundLoopback, ServerError, ServerHandle, ShutdownError, start_server,
+        start_server_with_slow_signal, wait_for_ready,
     };
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, oneshot};
     use url::Url;
 
     struct TestResponse {
@@ -378,6 +533,15 @@ mod tests {
         tauri::async_runtime::block_on(future)
     }
 
+    /// Releases a non-yielding test task even if an assertion panics.
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn binds_ephemeral_loopback_port_and_reports_conflicts_and_non_loopback() {
         let first = BoundLoopback::bind().unwrap();
@@ -398,7 +562,10 @@ mod tests {
             let bound = BoundLoopback::bind().unwrap();
             let addr = bound.addr();
             let origin = bound.origin().clone();
-            let started = start_server(bound).await.unwrap();
+            let started =
+                start_server_with_slow_signal(bound, Arc::new(Notify::new()), Vec::new(), false)
+                    .await
+                    .unwrap();
             let server = started.server;
             let mut reports = started.reports;
 
@@ -494,9 +661,10 @@ mod tests {
             let addr = bound.addr();
             let origin = bound.origin().clone();
             let slow_started = Arc::new(Notify::new());
-            let started = start_server_with_slow_signal(bound, Arc::clone(&slow_started))
-                .await
-                .unwrap();
+            let started =
+                start_server_with_slow_signal(bound, Arc::clone(&slow_started), Vec::new(), false)
+                    .await
+                    .unwrap();
             let server = started.server;
             let _reports = started.reports;
 
@@ -531,6 +699,257 @@ mod tests {
         let error = ServerError::Startup("broken config".to_owned());
         assert!(error.to_string().contains("broken config"));
         let timeout = ServerError::ShutdownTimeout;
-        assert!(timeout.to_string().contains("graceful shutdown"));
+        assert!(
+            timeout.to_string().contains("per-phase deadline"),
+            "message should document two-phase deadline: {timeout}"
+        );
+    }
+
+    #[test]
+    fn failed_startup_is_reported_as_startup_error() {
+        tauri_block_on(async {
+            let bound = BoundLoopback::bind().unwrap();
+            let error = match start_server_with_slow_signal(
+                bound,
+                Arc::new(Notify::new()),
+                vec![("APP_DEBUG".to_owned(), "maybe".to_owned())],
+                false,
+            )
+            .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("expected startup to fail"),
+            };
+
+            assert!(matches!(error, ServerError::Startup(_)));
+        });
+    }
+
+    #[test]
+    fn server_task_failure_is_reported_with_context() {
+        tauri_block_on(async {
+            let bound = BoundLoopback::bind().unwrap();
+            let task = tauri::async_runtime::spawn(async move {
+                panic!("server task died");
+            });
+            let server = ServerHandle {
+                addr: bound.addr(),
+                base_url: bound.base_url().to_owned(),
+                origin: bound.origin().clone(),
+                shutdown: None,
+                task: Some(task),
+                log_guard: None,
+                abort_requested: false,
+            };
+
+            let error = server.shutdown().await.unwrap_err();
+            let ShutdownError::Server(error) = error else {
+                panic!("expected confirmed server error, got: {error}");
+            };
+            assert!(matches!(error, ServerError::Startup(_)));
+            assert!(
+                error.to_string().contains("server task failed"),
+                "unexpected error: {error}"
+            );
+        });
+    }
+
+    #[test]
+    fn shutdown_timeout_aborts_the_server_task_instead_of_detaching() {
+        tauri_block_on(async {
+            let bound = BoundLoopback::bind().unwrap();
+            let (tx, mut rx) = oneshot::channel::<()>();
+            let task: tauri::async_runtime::JoinHandle<io::Result<()>> =
+                tauri::async_runtime::spawn(async move {
+                    let _sender = tx;
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    Ok(())
+                });
+            let server = ServerHandle {
+                addr: bound.addr(),
+                base_url: bound.base_url().to_owned(),
+                origin: bound.origin().clone(),
+                shutdown: None,
+                task: Some(task),
+                log_guard: None,
+                abort_requested: false,
+            };
+
+            let error = server
+                .shutdown_with_timeout(Duration::from_millis(50))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ShutdownError::Server(ServerError::ShutdownTimeout)
+            ));
+
+            // The sender was owned by the task future. When the task was
+            // aborted and its future dropped, the sender was dropped and the
+            // channel closed. Observing `Closed` proves the task was
+            // cancelled and terminated, not left detached in the background.
+            assert_eq!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed),
+                "server task was not aborted/terminated after shutdown timeout"
+            );
+        });
+    }
+
+    #[test]
+    fn double_timeout_returns_owned_handle_and_can_clean_up() {
+        tauri_block_on(async {
+            let bound = BoundLoopback::bind().unwrap();
+            let release = Arc::new(AtomicBool::new(false));
+            let _release_on_drop = ReleaseOnDrop(Arc::clone(&release));
+            let release_task = Arc::clone(&release);
+            let entered = Arc::new(Notify::new());
+            let entered_task = Arc::clone(&entered);
+            let stuck_task = tauri::async_runtime::spawn(async move {
+                // Signal startup before entering non-yielding work so the test
+                // can confirm the task is actually running before shutdown.
+                entered_task.notify_one();
+                // Non-yielding busy work: no cancellation point, so abort()
+                // requests cancellation but the task does not act on it until
+                // the test releases the flag.
+                while !release_task.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                Ok(())
+            });
+            let server = ServerHandle {
+                addr: bound.addr(),
+                base_url: bound.base_url().to_owned(),
+                origin: bound.origin().clone(),
+                shutdown: None,
+                task: Some(stuck_task),
+                log_guard: None,
+                abort_requested: false,
+            };
+
+            // Confirm the task has started its non-yielding loop before
+            // beginning shutdown deadlines. Without this, abort() may cancel a
+            // task that has not yet been scheduled.
+            entered.notified().await;
+
+            // Both phases time out because the stuck task never terminates.
+            let failure = server
+                .shutdown_with_timeout(Duration::from_millis(50))
+                .await
+                .unwrap_err();
+            let server = match failure {
+                ShutdownError::Unconfirmed { error, server } => {
+                    assert!(matches!(error, ServerError::ShutdownTimeout));
+                    *server
+                }
+                other => panic!("expected unconfirmed shutdown, got: {other}"),
+            };
+
+            // Ownership is explicit: the returned handle still owns the task.
+            assert!(
+                server.task.is_some(),
+                "task handle should be returned owned after double timeout"
+            );
+
+            // Release the task and retry shutdown so the test cleans up
+            // everything it started and verifies the handle is usable.
+            release.store(true, Ordering::SeqCst);
+            server
+                .shutdown_with_timeout(Duration::from_secs(2))
+                .await
+                .expect("released task should terminate and allow retry");
+        });
+    }
+
+    #[test]
+    fn logging_guard_is_retained_on_unconfirmed_shutdown_and_reuse_is_tolerated() {
+        tauri_block_on(async {
+            // This is the only test that enables Laravel logging, so the
+            // process-global tracing subscriber state is deterministic.
+            let first_bound = BoundLoopback::bind().unwrap();
+            let first_origin = first_bound.origin().clone();
+            let started = start_server(first_bound).await.unwrap();
+            let mut first = started.server;
+            wait_for_ready(&first_origin, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let guard = first
+                .log_guard
+                .take()
+                .expect("first init_logging should install a LogGuard");
+
+            // A second startup cannot install another global subscriber:
+            // `init_logging` reports `AlreadyInstalled` and degrades
+            // gracefully, logging to the existing subscriber instead of
+            // failing startup.
+            let second_bound = BoundLoopback::bind().unwrap();
+            let second_origin = second_bound.origin().clone();
+            let started = start_server(second_bound).await.unwrap();
+            let second = started.server;
+            wait_for_ready(&second_origin, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(
+                second.log_guard.is_none(),
+                "second init_logging should observe AlreadyInstalled"
+            );
+            assert_eq!(get(&second_origin, "/up").await.status, 200);
+            second.shutdown().await.unwrap();
+
+            // Shut down the first server's task while keeping its real guard.
+            first.shutdown().await.unwrap();
+
+            let bound = BoundLoopback::bind().unwrap();
+            let release = Arc::new(AtomicBool::new(false));
+            let _release_on_drop = ReleaseOnDrop(Arc::clone(&release));
+            let release_task = Arc::clone(&release);
+            let entered = Arc::new(Notify::new());
+            let entered_task = Arc::clone(&entered);
+            let stuck_task = tauri::async_runtime::spawn(async move {
+                // Signal startup before entering non-yielding work so the test
+                // can confirm the task is actually running before shutdown.
+                entered_task.notify_one();
+                while !release_task.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                Ok(())
+            });
+            let server = ServerHandle {
+                addr: bound.addr(),
+                base_url: bound.base_url().to_owned(),
+                origin: bound.origin().clone(),
+                shutdown: None,
+                task: Some(stuck_task),
+                log_guard: Some(guard),
+                abort_requested: false,
+            };
+
+            // Confirm the task has started its non-yielding loop before
+            // beginning shutdown deadlines. Without this, abort() may cancel a
+            // task that has not yet been scheduled.
+            entered.notified().await;
+
+            let failure = server
+                .shutdown_with_timeout(Duration::from_millis(50))
+                .await
+                .unwrap_err();
+            let server = match failure {
+                ShutdownError::Unconfirmed { error, server } => {
+                    assert!(matches!(error, ServerError::ShutdownTimeout));
+                    *server
+                }
+                other => panic!("expected unconfirmed shutdown, got: {other}"),
+            };
+            assert!(
+                server.log_guard.is_some(),
+                "logging guard must remain owned on unconfirmed shutdown"
+            );
+
+            release.store(true, Ordering::SeqCst);
+            server
+                .shutdown_with_timeout(Duration::from_secs(2))
+                .await
+                .expect("released task should terminate and release the guard");
+        });
     }
 }
