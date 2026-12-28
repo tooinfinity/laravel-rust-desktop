@@ -63,7 +63,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Graceful shutdown on Tauri exit | `laravel-rust-desktop` | `block_on(server.shutdown())` after `app.run_return()` returns. |
 | WebView navigation restriction to the loopback origin | `laravel-rust-desktop` (via Tauri `on_navigation`) | Exact-origin match; credentials/other ports/HTTPS/non-HTTP denied. |
 | Deny new WebView windows (popups) | `laravel-rust-desktop` (via Tauri `on_new_window`) | `NewWindowResponse::Deny`. |
-| Error types for startup and shutdown | `laravel-rust-desktop` | `DesktopError::{Io, Startup}`, `ShutdownError::{Server, Unconfirmed}`, unconfirmed-handle retention. |
+| Error types for startup and shutdown | `laravel-rust-desktop` | `DesktopError::{Io, Startup, Runtime}`, `ShutdownError::{Server, Unconfirmed}`, unconfirmed-handle retention. |
 
 ### 3.2 Out of scope for v0.1.0 (deferred)
 
@@ -200,8 +200,8 @@ The POC proves steps 1–4, 6–9, and 10. Step 5 (`init_logging` + guard retent
 | Outcome | Handle consumed? | LogGuard dropped? | Caller action |
 |---------|------------------|-------------------|---------------|
 | Clean drain within deadline | Yes | Yes | None. |
-| Server error within deadline | Yes | Yes | Handle/report `DesktopError::Startup` via `ShutdownError::Server`. |
-| Timeout, task aborts and terminates | Yes | Yes | Report `ShutdownError::Server(DesktopError::Startup(...))` with a shutdown-timeout message; retry optional. |
+| Server error within deadline | Yes | Yes | Handle/report `DesktopError::Runtime` via `ShutdownError::Server`. |
+| Timeout, task aborts and terminates | Yes | Yes | Report `ShutdownError::Server(DesktopError::Runtime(...))` with a shutdown-timeout message; retry optional. |
 | Double timeout (task stuck, non-yielding) | **No** — returned as `Unconfirmed` | **No** — retained | Retain handle, retry shutdown, or `process::exit` as final cutoff (`ShutdownError::Unconfirmed`). |
 
 ### 11.3 What graceful shutdown does NOT do (documented gaps)
@@ -215,7 +215,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 
 ### 11.4 Failure handling
 
-- Startup failure (`try_create`, `boot`, `init_logging`, bind) returns `DesktopError::Startup`; any owned resources are cleaned up before returning. No `ServerHandle` is returned and nothing is left running.
+- Startup failure (`try_create`, `boot`, `init_logging`, environment validation) returns `DesktopError::Startup`; listener binding/I/O failures return `DesktopError::Io`; any owned resources are cleaned up before returning. No `ServerHandle` is returned and nothing is left running.
 - **Readiness timeout leaves the server running.** The caller owns cleanup: it must explicitly call `ServerHandle::shutdown()` rather than drop the handle (dropping detaches the server task and drops the `LogGuard` while the task may still run). Required sequence after `wait_for_ready` returns an error:
   ```rust
   match server.shutdown().await {
@@ -255,7 +255,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 | `APP_ENV`, `APP_DEBUG` | Package (fixed) | `production`/`false`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
 | `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — ephemeral state only; no cross-launch key persistence |
 | Cache/session/queue | Package | In-memory drivers | Implemented (POC pattern) |
-| Logging channel/level | Package | `stderr`/`warn` via `init_logging()` | Implemented (POC pattern) |
+| Logging channel/level | Package (fixed) | `stderr`/`warn` via `init_logging()`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
 | Health path | Laravel Rust | `/up` compiled into router | Consumed by package |
 | Routes (business) | Application | Registered by the application's routing | Application responsibility |
 | Authentication | Application | Route/middleware-level; not provided by package | Requirement, unresolved |

@@ -66,7 +66,7 @@ pub struct DesktopConfig {
 }
 ```
 
-- **Responsibility:** Holds optional configuration supplied by the application. The package fixes everything security-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory drivers, and a fresh `APP_KEY` per instance. `extra_env` lets applications add non-security-critical env; the reserved keys `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `CACHE_STORE`, `SESSION_DRIVER`, and `QUEUE_CONNECTION` are rejected if present in `extra_env`, so callers cannot override the fixed production configuration through it.
+- **Responsibility:** Holds optional configuration supplied by the application. The package fixes everything security-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory drivers, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. `extra_env` lets applications add non-security-critical env; the reserved keys `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, and `QUEUE_CONNECTION` are rejected if present in `extra_env`, so callers cannot override the fixed production configuration through it.
 - **Why public:** Callers must construct it to create a `DesktopServer`. It is the configuration seam.
 - **Owner:** The application constructs it; `DesktopServer` borrows/consumes it at `start()`.
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
@@ -99,6 +99,7 @@ impl DesktopServer {
 - **Error behavior:**
   - `DesktopError::Io` — listener binding and socket I/O failures (e.g. `bind()` on `127.0.0.1:0`, `AddrInUse`).
   - `DesktopError::Startup` — Laravel application construction, boot, environment validation, and logging initialization failures (`try_create`, `boot`, `init_logging`); any resources acquired so far are cleaned up before returning.
+  - `DesktopError::Runtime` — server-task and shutdown failures after the server has started (task panic, forced-cancellation timeout, drain timeout). These are runtime failures, not startup failures.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
 > **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** and the caller owns cleanup: it must explicitly call `server.shutdown()` rather than drop the `ServerHandle` (dropping detaches the server task and drops the `LogGuard` while the task may still run). This mirrors the POC and keeps the entry point deterministic.
@@ -142,6 +143,7 @@ pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> 
 pub enum DesktopError {
     Io(std::io::Error),
     Startup(String),
+    Runtime(String),
 }
 
 pub enum ShutdownError {
@@ -169,7 +171,7 @@ use std::time::Duration;
 
 // 1. Configure (security-relevant defaults fixed by the package).
 let config = DesktopConfig {
-    extra_env: vec![("LOG_LEVEL".to_owned(), "warn".to_owned())],
+    extra_env: Vec::new(),
 };
 
 // 2. Bootstrap and start serving (runs on tauri::async_runtime).
@@ -265,7 +267,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; package holds `LogGuard`; public API only. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
-| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, and in-memory drivers. `extra_env` is audited and cannot override the reserved keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`). |
+| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory drivers. `extra_env` is audited and cannot override the reserved keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`). |
 | Error handling | `DesktopError` (startup/I/O) vs `ShutdownError` (confirmed vs unconfirmed); `Unconfirmed` forces explicit retention/retry decision. |
 | Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle; process exit as final cutoff. |
 | Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. |
