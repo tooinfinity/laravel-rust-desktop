@@ -97,8 +97,8 @@ impl DesktopServer {
 - **Owner:** The caller creates and owns it until `start()` consumes it.
 - **Lifecycle:** `new` → `start(self)` → `ServerHandle`. `DesktopServer` is consumed by `start()` so boot cannot be half-applied.
 - **Error behavior:**
-  - `DesktopError::Startup` — bind, `try_create`, `boot`, or `init_logging` failure. Any resources acquired so far are cleaned up before returning.
-  - `DesktopError::Io` — bind/listener I/O failure.
+  - `DesktopError::Io` — listener binding and socket I/O failures (e.g. `bind()` on `127.0.0.1:0`, `AddrInUse`).
+  - `DesktopError::Startup` — Laravel application construction, boot, environment validation, and logging initialization failures (`try_create`, `boot`, `init_logging`); any resources acquired so far are cleaned up before returning.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
 > **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** and the caller owns cleanup: it must explicitly call `server.shutdown()` rather than drop the `ServerHandle` (dropping detaches the server task and drops the `LogGuard` while the task may still run). This mirrors the POC and keeps the entry point deterministic.

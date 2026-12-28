@@ -191,7 +191,7 @@ The index page sets:
 
 - `APP_KEY` is generated fresh per application instance via `Encrypter::generate_key(Cipher::Aes256Cbc)`; never persisted, never read from ambient env.
 - The `Env` is isolated (`replace_env`); ambient `.env` files and host environment variables cannot alter `APP_URL`, `APP_ENV`, `APP_DEBUG`, or security-relevant settings.
-- `APP_ENV=production`, `APP_DEBUG=false` are defaults.
+- `APP_ENV=production`, `APP_DEBUG=false` are fixed by the package in v0.1.0; overrides are deferred to a future version.
 
 **Requirement:** Secrets (e.g. future API keys, auth secrets) must not be logged or included in error messages. Logging writes to stderr; local users can read stderr (R4).
 
