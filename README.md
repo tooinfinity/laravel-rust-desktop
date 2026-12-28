@@ -21,13 +21,15 @@ integration for Laravel Rust applications.
 - [`docs/architecture.md`](docs/architecture.md) — proposed production architecture:
   package boundaries, Laravel Rust / Tauri 2 / WebView relationship, boot
   sequence, dynamic loopback port allocation, `APP_URL`, server startup and
-  readiness, WebView startup, server task ownership, graceful shutdown,
-  configuration, supported and deferred capabilities. Includes a Mermaid
-  lifecycle diagram.
+  readiness, application-owned WebView integration requirements, server task
+  ownership, graceful shutdown, configuration (including reviewed database
+  settings), supported and deferred capabilities. Includes a Mermaid lifecycle
+  diagram.
 - [`docs/security.md`](docs/security.md) — security model and threat boundaries:
-  loopback-only binding, dynamic port allocation, WebView navigation
-  restrictions, Tauri IPC allowlisting, authentication requirements, CSRF,
-  CSP, secret handling, logging, and a threat model.
+  loopback-only binding, dynamic port allocation, application-owned WebView
+  navigation/popup integration requirements, Tauri IPC allowlisting,
+  authentication requirements, CSRF, CSP, secret handling, logging, and a
+  threat model.
 - [`docs/api-design.md`](docs/api-design.md) — proposed smallest public API for
   v0.1.0: `DesktopConfig`, `DesktopServer`, `ServerHandle`, `wait_for_ready`,
   and error types, with ownership, lifecycle, and error behavior for each.
@@ -41,8 +43,10 @@ integration for Laravel Rust applications.
 
 A separate, unpublished feasibility crate lives in `poc/` (`laravel-rust-tauri-poc`).
 It proves loopback bind, `Application::into_router()` served with `axum::serve`,
-`GET /up` readiness polling, Tauri WebView startup on the loopback origin,
-navigation restrictions, popup denial, and graceful in-flight-request drain.
+`GET /up` readiness polling, graceful in-flight-request drain, and
+application-side Tauri WebView startup on the loopback origin with navigation
+restrictions and popup denial (the WebView guards are owned by the application,
+not exposed by the package API).
 
 ```sh
 # Focused lifecycle/security tests (8 tests)

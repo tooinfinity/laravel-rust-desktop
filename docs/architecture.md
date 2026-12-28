@@ -16,15 +16,15 @@ It establishes a technically justified design baseline **before** production imp
 
 - Defines package responsibilities and boundaries.
 - Describes the relationship between Laravel Rust, Tauri 2, and the WebView.
-- Documents the application construction and boot sequence, dynamic loopback port allocation, `APP_URL`, server startup/readiness, WebView startup, server task ownership, graceful shutdown, configuration, and component boundaries.
+- Documents the application construction and boot sequence, dynamic loopback port allocation, `APP_URL`, server startup/readiness, application-owned WebView integration requirements, server task ownership, graceful shutdown, configuration, and component boundaries.
 - Lists supported and deferred capabilities.
 - Includes a Mermaid lifecycle diagram.
 
 ### 1.2 What this document does not do
 
 - It does **not** implement the production API or modify Rust application code.
-- It does **not** claim full lifecycle parity with Laravel Rust's native `serve` command. That parity is **not achievable** with Laravel Rust 0.6.0 public APIs (see the audit in `AUDIT-INDEPENDENT-SERVER-LIFECYCLE.md`).
-- It does **not** cover mobile, packaging/updater, notifications, tray, SQLite, or non-loopback binding. Those are deferred.
+- It does **not** claim full lifecycle parity with Laravel Rust's native `serve` command. That parity is **not achievable** with Laravel Rust 0.6.0 public APIs (see §11.3).
+- It does **not** cover mobile, packaging/updater, notifications, tray, end-to-end SQLite migration/persistence workflows, or non-loopback binding. Those are deferred. Database connection configuration is supported in v0.1.0 through the reviewed `database_env` allowlist (§5, §12); database pool shutdown remains unavailable with Laravel Rust 0.6.0 public APIs (§11.3).
 
 ---
 
@@ -38,8 +38,8 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | App construction + boot | `try_create()` → `boot()` → `into_router()` works; `APP_URL` set from dynamic port. | Same sequence, plus `init_logging()` with retained `LogGuard`. | `init_logging()` under concurrent subscribers (degraded path proven only in tests). |
 | HTTP serving | `axum::serve` + `with_graceful_shutdown` serves the router on Tauri's runtime; in-flight requests drain. | Same (Approach A). | Connection limits, idle timeout, body timeout — unavailable from public APIs. |
 | Readiness | `GET /up` polling detects readiness and timeouts. | Same. | Readiness under cold boot on slow hardware (Windows WebView2, macOS WKWebView). |
-| WebView startup | Tauri window loads `http://127.0.0.1:<port>` via `WebviewUrl::External`; navigation restricted to exact origin; popups denied. | Same. | Cross-platform WebView behavior (WebKitGTK verified; WebView2/WKWebView not tested). |
-| IPC | `__TAURI_INTERNALS__.invoke("plugin:window|get_all_windows")` denied; `withGlobalTauri: false`, no capabilities. | Same, allowlisted commands only. | Narrow command allowlist design for privileged local APIs. |
+| WebView startup | Tauri window loads `http://127.0.0.1:<port>` via `WebviewUrl::External`; navigation restricted to exact origin; popups denied. | **Application-owned** integration, not package API: exact-origin `on_navigation` guard, `on_new_window` deny, and Tauri hardening (§3.3, §9). | Cross-platform WebView behavior (WebKitGTK verified; WebView2/WKWebView not tested). |
+| IPC | `__TAURI_INTERNALS__.invoke("plugin:window|get_all_windows")` denied; `withGlobalTauri: false`, no capabilities. | **Application-owned** Tauri config (`withGlobalTauri: false`, empty capabilities, allowlisted commands). | Narrow command allowlist design for privileged local APIs. |
 | Shutdown | Two-phase shutdown (graceful drain + forced cancellation) with unconfirmed-handle retention. | Same. | Forced cutoff below framework level; DB/tick/background shutdown coordination. |
 | Auth / CSRF | None implemented; routes unauthenticated. | Application-level auth on mutating routes (requirement, not implementation). | Any concrete authentication mechanism. |
 
@@ -49,7 +49,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 
 ## 3. Package responsibilities and boundaries
 
-`laravel-rust-desktop` is the **integration layer** between a Laravel Rust application and a Tauri 2 desktop shell. It owns the Rust-side desktop lifecycle; it does not own the Laravel application business logic, the Tauri frontend, or the WebView rendering engine.
+`laravel-rust-desktop` is the **integration layer** between a Laravel Rust application and a Tauri 2 desktop shell. It owns the Rust-side HTTP server lifecycle; it does not own the Laravel application business logic, WebView creation, Tauri configuration, the Tauri frontend, or the WebView rendering engine. The application owns those pieces and must satisfy the mandatory integration requirements in §3.3 and §9.
 
 ### 3.1 In scope for v0.1.0
 
@@ -60,9 +60,8 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Serve the Axum router on Tauri's Tokio runtime | `laravel-rust-desktop` | Approach A: `axum::serve` + `with_graceful_shutdown`; no second runtime. |
 | Readiness detection via `GET /up` | `laravel-rust-desktop` | Polls loopback until 200 or timeout. |
 | Own the server task and `LogGuard` for process lifetime | `laravel-rust-desktop` | `ServerHandle` consumes itself on shutdown; guard dropped only after confirmed termination. |
-| Graceful shutdown on Tauri exit | `laravel-rust-desktop` | `block_on(server.shutdown())` after `app.run_return()` returns. |
-| WebView navigation restriction to the loopback origin | `laravel-rust-desktop` (via Tauri `on_navigation`) | Exact-origin match; credentials/other ports/HTTPS/non-HTTP denied. |
-| Deny new WebView windows (popups) | `laravel-rust-desktop` (via Tauri `on_new_window`) | `NewWindowResponse::Deny`. |
+| Graceful shutdown trigger and cleanup | `laravel-rust-desktop` (called by application on Tauri exit) | Application calls `block_on(server.shutdown())` after `app.run_return()` returns; package performs bounded shutdown. |
+| Validate and apply allowlisted application configuration | `laravel-rust-desktop` | Rejects non-allowlisted keys; keeps package security/lifecycle settings fixed; supports reviewed database settings through `database_env`. |
 | Error types for startup and shutdown | `laravel-rust-desktop` | `DesktopError::{Io, Startup, Runtime}`, `ShutdownError::{Server, Unconfirmed}`, unconfirmed-handle retention. |
 
 ### 3.2 Out of scope for v0.1.0 (deferred)
@@ -76,6 +75,21 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Mobile, packaging, updater, tray, notifications | Tauri desktop focus; not part of the POC scope. | Separate feature PRs. |
 | Unix-domain socket binding | Laravel Rust 0.6.0 `Server.host` is TCP only. | Framework support for non-TCP hosts. |
 | Concrete authentication mechanism | No public Laravel Rust API authenticates local callers to the loopback server. | Application-level auth or framework auth API. |
+| WebView creation / Tauri integration API | The package owns server lifecycle only; the application creates the WebView and must install navigation/popup guards and Tauri config (§3.3, §9). | A safe helper API designed post-v0.1.0. |
+| End-to-end SQLite migration/persistence tooling and packaging | Database connection settings are supported through `database_env`, but SQLite migrations, long-term persistence validation, and bundling are application/framework concerns not covered by the POC. | Dedicated persistence/packaging work. |
+
+### 3.3 Mandatory application integration requirements (not enforced by the package API)
+
+The package's public API (`DesktopConfig`, `DesktopServer`, `ServerHandle`, `wait_for_ready`, errors) covers the Rust-side HTTP server lifecycle only. It does **not** create or control a WebView and does **not** configure the application's Tauri config or Laravel routes. The following are therefore **application-owned mandatory integration requirements**; using `DesktopServer` without them leaves the server or WebView unprotected, and the package cannot detect or enforce compliance:
+
+| Requirement | Application owner | Reference |
+|-------------|-------------------|-----------|
+| Create the Tauri WebView on the exact `ServerHandle::origin()` and install an `on_navigation` guard that allows only that exact origin | Tauri integration code (`setup`) | §9; `docs/api-design.md` §5 |
+| Deny new windows/popups via `on_new_window` returning `NewWindowResponse::Deny` | Tauri integration code | §9 |
+| Harden Tauri IPC: `withGlobalTauri: false`, empty/minimal capabilities, allowlisted commands only | Application `tauri.conf.json` / Tauri builder | §9; `docs/security.md` §5.6 |
+| Set CSP and security headers (`default-src 'self'`, `cache-control: no-store`, etc.) on served pages | Application routes (e.g. index handler) | §9; `docs/security.md` §5.9 |
+| Application-level authentication on mutating routes; CSRF tokens for cookie/session-authenticated mutations | Application routes/middleware | `docs/security.md` §5.7–§5.8 |
+| Host validation (`TrustHosts`) rejecting forged `Host` headers | Laravel Rust application configuration | `docs/security.md` §4.4 (M8) |
 
 ---
 
@@ -88,7 +102,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 │  │  Tauri 2     │  │  WebView (WebKitGTK / WebView2 /   │   │
 │  │  runtime     │  │  WKWebView) — renders HTML/JS     │   │
 │  │  (event loop │  │  loads http://127.0.0.1:<port>    │   │
-│  │  + Tokio)    │  │  restricted to loopback origin    │   │
+│  │  + Tokio)    │  │  origin guard: application-owned  │   │
 │  └──────┬───────┘  └───────────────────────────────────┘   │
 │         │                                                    │
 │         │ IPC (allowlisted commands only)                    │
@@ -115,8 +129,8 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 ```
 
 - **Laravel Rust** provides the application backend: routing, kernel, request lifecycle, health endpoint (`/up`), encrypter, logging (`LogGuard`). It is invoked through public APIs only (`try_create`, `boot`, `init_logging`, `into_router`). It does **not** own the listener or the shutdown signal in this design — the package does.
-- **Tauri 2** provides the desktop runtime (global multi-thread Tokio), the event loop (`app.run_return()`), the WebView window, and IPC. Tauri owns the runtime; the package's server task is spawned on `tauri::async_runtime`.
-- **The WebView** loads the local Laravel URL (`WebviewUrl::External`) and is restricted to the exact loopback origin. It is a renderer, not a security boundary for the HTTP API (see `docs/security.md`).
+- **Tauri 2** provides the desktop runtime (global multi-thread Tokio), the event loop (`app.run_return()`), the WebView window, and IPC. Tauri owns the runtime; the package's server task is spawned on `tauri::async_runtime`. The **application** creates the WebView using Tauri APIs; the package does not.
+- **The WebView** is created by the application on the local Laravel origin (`WebviewUrl::External`). The application must install the exact-origin navigation guard and popup denial; the package API cannot enforce them (§3.3, §9). The WebView is a renderer, not a security boundary for the HTTP API (see `docs/security.md`).
 
 ---
 
@@ -125,7 +139,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 The package performs these steps **before** Tauri owns the event loop, using `tauri::async_runtime::block_on` for async work:
 
 1. **Bind loopback.** `BoundLoopback::bind()` binds `StdTcpListener` on `127.0.0.1:0`, sets it non-blocking, reads the assigned port, and builds `base_url` (`http://127.0.0.1:<port>`) and `origin` (`Url`). Binding before Laravel configures reserves the port and lets `APP_URL` contain the real dynamic port.
-2. **Configure environment.** Validate `DesktopConfig::extra_env` against the explicit v0.1.0 allowlist (`APP_NAME` only; any other key returns `DesktopError::Startup` before boot), then build an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, `APP_URL=<base_url>`, in-memory cache/session/queue, and `LOG_CHANNEL=stderr`. Allowlisted values cannot override these fixed settings.
+2. **Configure environment.** Validate `DesktopConfig::extra_env` (`APP_NAME` only) and `DesktopConfig::database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed allowlists; any other key returns `DesktopError::Startup` before boot. Then build an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, `APP_URL=<base_url>`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted metadata/database settings. Fixed package values and `APP_URL` cannot be overridden. `DB_*`/`DATABASE_URL` settings may hold credentials and must never be logged (M12).
 3. **Construct application.** `ApplicationBuilder::try_create()` → `Application`.
 4. **Boot.** `application.boot().await`.
 5. **Initialize logging.** `application.init_logging()` returns a `LogGuard`; the package holds it for the entire backend lifetime. If a subscriber is already installed (`AlreadyInstalled`), logging degrades gracefully to the existing subscriber rather than failing startup.
@@ -133,9 +147,9 @@ The package performs these steps **before** Tauri owns the event loop, using `ta
 7. **Adapt listener.** Convert the `StdTcpListener` to `tokio::net::TcpListener` via `TcpListener::from_std`.
 8. **Spawn server.** On `tauri::async_runtime`, spawn `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)`. The server task and `LogGuard` are owned by `ServerHandle`.
 9. **Readiness.** Poll `GET <origin>/up` over raw TCP until status 200 or timeout. Only then proceed to open the WebView.
-10. **Open WebView.** Tauri `setup` creates a window with `WebviewUrl::External(entry_url)`, `on_navigation` restricted to the exact origin, `on_new_window` deny.
+10. **Application integration (not package-enforced).** The application's Tauri `setup` creates a WebView window with `WebviewUrl::External(origin)`, installs `on_navigation` restricted to the exact origin, and installs `on_new_window` deny. The package does not create the WebView and cannot enforce this step; it is a mandatory requirement (§3.3, §9).
 
-The POC proves steps 1–4, 6–9, and 10. Step 5 (`init_logging` + guard retention) is proven in POC tests; the degraded `AlreadyInstalled` path is documented but not production-hardened.
+The POC proves steps 1–4 and 6–10 (steps 9–10 are application-side integration in the POC). Step 5 (`init_logging` + guard retention) is proven in POC tests; the degraded `AlreadyInstalled` path is documented but not production-hardened.
 
 ---
 
@@ -153,27 +167,32 @@ The POC proves steps 1–4, 6–9, and 10. Step 5 (`init_logging` + guard retent
 ## 7. `APP_URL` configuration
 
 - `APP_URL` is set to the bound loopback base URL (`http://127.0.0.1:<port>`) **before** `try_create()`, so Laravel's URL generation, redirect logic, and health-check origin all use the dynamic port.
-- The environment is isolated from ambient variables and `.env` files to prevent accidental changes to the security posture (the POC does this via `Env::from_iter` + `replace_env`). `extra_env` is allowlist-only (`APP_NAME`); any other key is rejected, so it cannot override fixed configuration.
+- The environment is isolated from ambient variables and `.env` files to prevent accidental changes to the security posture (the POC does this via `Env::from_iter` + `replace_env`). `extra_env` is allowlist-only (`APP_NAME`); `database_env` is allowlist-only (reviewed Laravel Rust database connection keys). Any other key is rejected, so neither input can override fixed security/lifecycle configuration. Database settings are applied to the isolated environment before `try_create()`; database credentials are secrets and must never be logged (M12).
 - `APP_ENV=production`, `APP_DEBUG=false` are fixed by the package for v0.1.0; overrides are deferred to a future version.
 
 ---
 
 ## 8. HTTP server startup and readiness detection
 
-- **Transport:** Approach A — `axum::serve` (HTTP/1) over the independently bound listener, with `with_graceful_shutdown` on a Tauri-owned `oneshot`. This is the POC's proven approach. Approach B (raw `http1::Builder::serve_connection`) was evaluated in the audit and rejected: it adds complexity without closing any capability gap.
+- **Transport:** Approach A — `axum::serve` (HTTP/1) over the independently bound listener, with `with_graceful_shutdown` on a Tauri-owned `oneshot`. This is the POC's proven approach. Approach B (raw `http1::Builder::serve_connection`) was evaluated and rejected: it adds complexity without closing any capability gap.
 - **Readiness:** `wait_for_ready(origin, timeout)` polls `GET /up` over raw TCP until HTTP 200 or timeout elapses. Laravel Rust's health route (`/up`) is compiled into the router and has a kernel fast-path.
 - **Timeout:** bounded; on timeout the caller retains the `ServerHandle` and may retry or shut down. The POC uses 10s startup timeout.
 - **What readiness does not prove:** full framework lifecycle (ticks, DB, background work) — those are unavailable in the independent approach (see §11).
 
 ---
 
-## 9. WebView startup and local application loading
+## 9. Application integration: WebView creation and mandatory controls (not enforced by package)
 
-- After readiness is confirmed, Tauri `setup` opens a `WebviewWindowBuilder` with `WebviewUrl::External(entry_url)` where `entry_url` is the loopback origin (optionally with a `smoke=1` query in test/smoke mode).
-- **Navigation restriction:** `on_navigation` allows only the exact loopback origin (scheme `http`, host `127.0.0.1`, same port, no credentials). Other ports, `localhost`, HTTPS, subdomain lookalikes, userinfo/password, `file:`, `tauri:`, `about:blank` are denied.
-- **Popup denial:** `on_new_window` returns `NewWindowResponse::Deny`.
-- **Tauri config:** `withGlobalTauri: false`, no capability files, no permissions, no custom commands/plugins in v0.1.0. IPC is allowlisted to specific commands only (none defined in v0.1.0 beyond the default denial).
-- **Content restrictions:** the index page sets `default-src 'self'` CSP, `cache-control: no-store`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`. Laravel Rust's `TrustHosts` rejects forged `Host` headers with `400`.
+The package does **not** create or manage the WebView, and its public API cannot install Tauri navigation/popup guards or modify the application's Tauri config. After readiness (`wait_for_ready`), the application **MUST** perform the following in its own Tauri integration. Omitting any item leaves the WebView unprotected; the package cannot detect or enforce compliance (§3.3).
+
+- **Create the WebView** in Tauri `setup` with `WebviewUrl::External(origin)` where `origin` is the exact `ServerHandle::origin()` (optionally with a `smoke=1` query in test/smoke mode).
+- **Navigation restriction (M4):** `on_navigation` MUST allow only the exact loopback origin (scheme `http`, host `127.0.0.1`, same port, no credentials). Other ports, `localhost`, HTTPS, subdomain lookalikes, userinfo/password, `file:`, `tauri:`, and `about:blank` MUST be denied. See `docs/api-design.md` §5 for an example shape.
+- **Popup denial (M5):** `on_new_window` MUST return `NewWindowResponse::Deny`.
+- **Tauri hardening (M6):** the application's Tauri config MUST set `withGlobalTauri: false`, include no capability files/permissions, and expose only a narrow allowlist of commands/plugins (none in v0.1.0). The package does not ship or enforce this configuration.
+- **Content restrictions (M7/M8):** application routes MUST set `default-src 'self'` CSP, `cache-control: no-store`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'` on served pages. Laravel Rust's `TrustHosts` rejects forged `Host` headers with `400` (framework/application configuration).
+- **Authentication and CSRF:** application routes MUST require authentication on mutating endpoints and CSRF tokens on cookie/session-authenticated mutating routes (`docs/security.md` §5.7–§5.8).
+
+The POC demonstrates these controls application-side; they are not capabilities of the package's public API in v0.1.0.
 
 ---
 
@@ -254,14 +273,17 @@ These are deferred capabilities (§13). The package must not claim it performs t
 | `APP_URL` | Package | Derived from bound port, set before `try_create()` | Implemented (POC pattern) |
 | `APP_ENV`, `APP_DEBUG` | Package (fixed) | `production`/`false`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
 | `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — persistent encryption-dependent state unsupported across launches; no cross-launch key persistence |
-| Cache/session/queue | Package | In-memory drivers; not overridable through `extra_env` | Implemented (POC pattern) |
+| Cache/session/queue | Package | In-memory drivers; not overridable through `extra_env` or `database_env` | Implemented (POC pattern) |
 | Logging channel/level | Package (fixed) | `stderr`/`warn` via `init_logging()`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
-| Additional env (`extra_env`) | Package (allowlist) / Application (values) | Explicit v0.1.0 allowlist: `APP_NAME` only; any other key (e.g. `DB_CONNECTION`) rejected with `DesktopError::Startup` | Fixed allowlist (v0.1.0) |
+| Additional env (`extra_env`) | Package (allowlist) / Application (values) | Explicit v0.1.0 allowlist: `APP_NAME` only; any other key (fixed keys or database keys) rejected with `DesktopError::Startup` | Fixed allowlist (v0.1.0) |
+| Database settings (`database_env`) | Application (values) / Package (allowlist) | Reviewed allowlist for Laravel Rust's default connection: `DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`; any other key rejected. Application must enable the matching Laravel Rust database Cargo feature. Values may contain credentials; never logged (M12). | Supported via allowlist (v0.1.0); named/custom connections are application/framework-owned; DB pool shutdown unavailable (§11.3) |
 | Health path | Laravel Rust | `/up` compiled into router | Consumed by package |
 | Routes (business) | Application | Registered by the application's routing | Application responsibility |
-| Authentication | Application | Route/middleware-level; not provided by package | Requirement, unresolved |
-| CSP headers | Application (index page) | `default-src 'self'`, etc. | Implemented (POC pattern) |
-| Tauri capabilities/commands | Package (Tauri config) | `withGlobalTauri: false`, empty capabilities, allowlisted commands | Proposed |
+| Authentication / CSRF | Application | Route/middleware-level auth; CSRF tokens required for cookie/session-auth mutations; not provided by package | Requirement, unresolved |
+| CSP headers (M7) | Application (index page) | `default-src 'self'`, etc. | Application requirement (POC pattern; not package-enforced) |
+| WebView navigation restriction (M4) | Application (required Tauri integration) | `on_navigation` exact-origin guard derived from `ServerHandle::origin()` | Mandatory application requirement (not package-enforced; §3.3, §9) |
+| Popup denial (M5) | Application (required Tauri integration) | `on_new_window` returns `NewWindowResponse::Deny` | Mandatory application requirement (not package-enforced; §3.3, §9) |
+| Tauri capabilities/commands (M6) | Application (`tauri.conf.json`) | `withGlobalTauri: false`, empty capabilities, allowlisted commands | Mandatory application requirement (not package-enforced; §3.3, §9) |
 
 ---
 
@@ -273,18 +295,22 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - Laravel Rust `try_create()` → `boot()` → `init_logging()` → `into_router()`.
 - `axum::serve` + `with_graceful_shutdown` on Tauri's runtime.
 - `GET /up` readiness polling with timeout.
-- WebView loads the loopback origin; navigation restricted to exact origin; popups denied.
 - Two-phase bounded graceful shutdown with unconfirmed-handle retention.
 - `LogGuard` held for backend lifetime; degraded `AlreadyInstalled` path.
-- Isolated environment; allowlisted `extra_env` (`APP_NAME` only); fresh `APP_KEY` per instance (persistent encryption-dependent state unsupported across launches; ordinary unencrypted persistent storage may still work depending on application storage configuration); no ambient `.env` leakage.
+- Isolated environment; allowlisted `extra_env` (`APP_NAME` only); reviewed `database_env` allowlist for configuring Laravel Rust's default database connection; fresh `APP_KEY` per instance (persistent encryption-dependent state unsupported across launches; ordinary unencrypted persistent storage can be configured through `database_env`); no ambient `.env` leakage.
 - Error types for startup/shutdown; `ServerHandle` self-consuming `shutdown()`.
+
+**Not provided by the package (application-owned):** WebView creation, `on_navigation`/`on_new_window` guards, Tauri configuration/hardening, CSP headers, and application authentication/CSRF middleware. These are mandatory application integration requirements (§3.3, §9); using `DesktopServer` alone does not enforce them.
 
 ### Deferred (post-v0.1.0)
 
 - Connection limits, idle timeout, request-body timeout/`408`, forced shutdown cutoff — require Laravel Rust public server-lifecycle APIs.
 - Background-task tracking, shutdown ticks, `Host::Server` context, database pool shutdown — private in Laravel Rust 0.6.0.
-- Concrete authentication mechanism for local API endpoints.
-- Persisted `APP_KEY` / cross-launch encrypted application state — v0.1.0 generates a fresh key per instance, so encryption-dependent data does not survive a restart (ordinary unencrypted persistent storage may still work depending on application storage configuration).
+- Concrete authentication mechanism and CSRF helpers for local API endpoints.
+- WebView creation / Tauri integration helper API (application-owned in v0.1.0).
+- Named/custom database connection inputs beyond Laravel Rust's environment-configured default connection.
+- End-to-end SQLite migration/persistence tooling, validation, and packaging.
+- Persisted `APP_KEY` / cross-launch encrypted application state — v0.1.0 generates a fresh key per instance, so encryption-dependent data does not survive a restart (ordinary unencrypted persistent storage can be configured through `database_env`).
 - Mobile, WebView2/WKWebView verification, packaging/updater, tray, notifications.
 - Unix-domain socket binding.
 
@@ -295,7 +321,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │  Tauri app (frontend + tauri.conf.json)                      │
-│  └─ WebView loads http://127.0.0.1:<port>  (navigation guard)│
+│  └─ WebView loads http://127.0.0.1:<port> (guards: app-owned)│
 └──────────────────┬───────────────────────────────────────────┘
                    │ IPC (allowlisted commands only)
                    ▼
@@ -326,25 +352,27 @@ These are deferred capabilities (§13). The package must not claim it performs t
 sequenceDiagram
     participant PKG as laravel-rust-desktop
     participant LR as Laravel Rust (0.6.0)
+    participant APP as Tauri application (WebView owner)
     participant TAU as Tauri 2 runtime
     participant WV as WebView
 
-    PKG->>PKG: 1. BoundLoopback::bind() on 127.0.0.1:0
-    PKG->>PKG: 2. Build isolated Env; APP_URL=http://127.0.0.1:<port>
+    PKG->>PKG: 1. Bind listener internally on 127.0.0.1:0
+    PKG->>PKG: 2. Validate allowlists; build isolated Env; APP_URL=http://127.0.0.1:<port>
     PKG->>LR: 3. ApplicationBuilder::try_create()
     PKG->>LR: 4. application.boot()
     PKG->>LR: 5. application.init_logging() -> LogGuard (retained)
     PKG->>LR: 6. application.into_router() -> Axum Router
     PKG->>TAU: 7. spawn axum::serve(listener, router).with_graceful_shutdown()
     PKG->>PKG: 8. wait_for_ready() polls GET /up until 200
-    PKG->>TAU: 9. Tauri setup: WebviewWindow(WebviewUrl::External(origin))
-    TAU->>WV: 10. Load local Laravel URL; navigation restricted to origin
+    APP->>TAU: 9. Tauri setup: create WebView(WebviewUrl::External(origin))
+    APP->>WV: 10. MUST enforce on_navigation exact-origin + on_new_window Deny; load origin
     WV-->>LR: 11. HTTP requests over loopback (GET /up, /api/...)
     LR-->>WV: 12. HTML/JSON responses
 
+    note right of APP: Step 10 and tauri.conf hardening are application-owned; package cannot enforce (§9)
     note right of TAU: User closes window / app_handle.exit()
     TAU->>TAU: 13. app.run_return() returns (event loop exits)
-    PKG->>PKG: 14. block_on(server.shutdown())
+    APP->>PKG: 14. block_on(server.shutdown())
     PKG->>PKG: 15. Phase 1: graceful drain (bounded)
     alt drain completes
         PKG->>PKG: 16a. Drop LogGuard; consume handle
@@ -365,18 +393,18 @@ sequenceDiagram
 These are design decisions that v0.1.0 does **not** implement. They are recorded here so they do not get lost, but they are explicitly out of scope for this documentation-only PR.
 
 1. **Authentication:** What mechanism authenticates local callers to the loopback HTTP API? Loopback binding does not authenticate local processes (see `docs/security.md`). Requirements only; no implementation proposed.
-2. **Configuration overrides:** How do applications override `APP_ENV`, `APP_DEBUG`, `LOG_LEVEL`, or extra env without breaking the isolated-environment guarantee?
+2. **Configuration overrides:** Should applications be able to override `APP_ENV`, `APP_DEBUG`, or `LOG_LEVEL`, or extend the reviewed `extra_env`/`database_env` allowlists, without breaking the isolated-environment guarantee? v0.1.0 keeps these fixed/allowlisted.
 3. **Cross-platform verification:** WebView2 (Windows) and WKWebView (macOS) readiness and navigation behavior are untested; Linux/WebKitGTK is the only verified platform.
 4. **Multiple server instances:** Can two desktop apps bind loopback ephemeral ports simultaneously? (Yes, ephemeral ports differ; `APP_URL` differs per instance — no conflict expected, but untested.)
 5. **Readiness timeout default:** Is 10s (POC) appropriate for all platforms, or should it be configurable?
 6. **Shutdown timeout default:** Is `2 × 5s` worst-case acceptable for desktop exit UX?
 7. **Framework API request:** Should the project request a public `serve_with_shutdown(listener, shutdown)` equivalent from Laravel Rust to close the lifecycle gaps (§11, §13)?
+8. **WebView integration helper:** Should a future version provide a Tauri helper that installs the exact-origin navigation guard and popup denial? v0.1.0 leaves this application-owned (§9); the package API cannot enforce it today.
 
 ---
 
 ## 17. Conventions followed
 
 - Documentation-only: no `src/` changes, no `Cargo.toml` dependency changes, no `poc/` changes.
-- No new dependencies introduced by this document; the production crate will add `axum`, `hyper`, `hyper-util`, `tokio`, `tauri`, `url` versions compatible with Laravel Rust 0.6.0's locked versions (see audit §2.2 on dependency duplication).
+- No new dependencies introduced by this document; the production crate will add `axum`, `hyper`, `hyper-util`, `tokio`, `tauri`, `url` versions compatible with Laravel Rust 0.6.0's locked versions to avoid duplicating dependency versions.
 - The POC (`poc/`) remains a separate, unpublished feasibility crate; nothing here modifies it.
-- The untracked `AUDIT-INDEPENDENT-SERVER-LIFECYCLE.md` is preserved and not overwritten.

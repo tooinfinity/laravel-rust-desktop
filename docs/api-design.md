@@ -10,7 +10,9 @@
 
 This document proposes the **smallest reasonable public API** for `laravel-rust-desktop` v0.1.0. It is the Rust-side integration layer that lets a Tauri 2 desktop app boot a Laravel Rust application over loopback HTTP and serve it to a local WebView.
 
-The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one readiness helper, and one error type. Every public item is justified by ownership, lifetime, and lifecycle concerns. Nothing here is implemented; signatures are illustrative and subject to change in the first implementation PR.
+The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one readiness helper, and a two-type error model (`DesktopError`, `ShutdownError`). Every public item is justified by ownership, lifetime, and lifecycle concerns. Nothing here is implemented; signatures are illustrative and subject to change in the first implementation PR.
+
+The crate owns the server lifecycle only. It does **not** create or manage the WebView; WebView navigation restrictions, popup denial, Tauri configuration, CSP headers, and application authentication/CSRF are mandatory **application integration requirements** (see `docs/architecture.md` §3.3 and §9; `docs/security.md` §5.4–§5.8).
 
 ---
 
@@ -37,8 +39,9 @@ The API does **not** provide:
 - A public `serve(listener, router)` replacement for Laravel Rust's native server (no framework parity; see `docs/architecture.md` §11).
 - Connection limits, idle timeout, body timeout/`408`, forced shutdown cutoff, background-task/tick/DB shutdown coordination (all unavailable from Laravel Rust 0.6.0 public APIs).
 - Authentication primitives, CSRF helpers, TLS, or Unix-domain socket support.
+- A WebView creation or Tauri integration API. The application owns WebView creation and must configure navigation restrictions, popup denial, and Tauri hardening itself; the package cannot enforce them (`docs/architecture.md` §9).
 - Mobile support or a `#[tokio::main]`-based runtime.
-- A persisted `APP_KEY` / cross-launch encrypted application state (v0.1.0 generates a fresh key per instance; persistent encryption-dependent state is unsupported across launches, though ordinary unencrypted persistent storage may still work depending on the application's storage configuration).
+- A persisted `APP_KEY` / cross-launch encrypted application state (v0.1.0 generates a fresh key per instance; persistent encryption-dependent state is unsupported across launches, though ordinary unencrypted persistent storage may still work when configured through `database_env`).
 
 ---
 
@@ -46,11 +49,14 @@ The API does **not** provide:
 
 | Type | Kind | Responsibility |
 |------|------|----------------|
-| `DesktopConfig` | struct | Configuration passed to `DesktopServer::new`. Fixed by package: loopback-only, production defaults; extensible via optional env overrides. |
+| `DesktopConfig` | struct | Configuration passed to `DesktopServer::new`. Package fixes loopback-only binding, production defaults, and in-memory cache/session/queue. The only inputs are two reviewed allowlists: non-security metadata (`extra_env`: `APP_NAME`) and application-owned database connection settings (`database_env`: `DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). |
 | `DesktopServer` | struct | Entry point. Owns config; bootstraps the Laravel Rust application (including binding the loopback listener) and starts serving via `start()`. |
 | `ServerHandle` | struct | Owning handle to a running server: the task, shutdown signal, and `LogGuard`. Self-consuming `shutdown()`. Also the source of the dynamic `base_url`/`origin` after start. |
-| `DesktopError` | enum | Startup / I/O / shutdown errors; distinct variants for confirmed vs. unconfirmed termination. |
+| `DesktopError` | enum | Startup, I/O, and runtime errors from `DesktopServer::start()` and the server task (`Io`, `Startup`, `Runtime`). Shutdown results are reported separately via `ShutdownError`. |
+| `ShutdownError` | enum | Shutdown outcome: confirmed `Server(DesktopError)` or `Unconfirmed { error, server }` carrying the still-owned handle. |
 | `wait_for_ready` | fn | Polls `GET /up` until ready or timeout. Free function for reuse and testing. |
+
+**Not provided by this API:** WebView creation, `on_navigation`/`on_new_window` guards, Tauri config enforcement, CSP response headers, and authentication/CSRF middleware. These are application-owned; `docs/architecture.md` §9 defines the mandatory integration requirements and `docs/security.md` §5 documents the corresponding controls. The package API cannot enforce them, so using `DesktopServer` alone does not make the WebView or mutating routes secure.
 
 ---
 
@@ -62,21 +68,28 @@ For each item: responsibility, why public, owner, lifecycle, error behavior.
 
 ```rust
 pub struct DesktopConfig {
-    /// Additional environment variables; only keys on the v0.1.0 allowlist
-    /// (`APP_NAME`) are accepted.
+    /// Application metadata; only allowlisted keys accepted (`APP_NAME`).
     pub extra_env: Vec<(String, String)>,
+    /// Application-owned database connection settings; only the reviewed
+    /// Laravel Rust database allowlist is accepted (`DB_CONNECTION`,
+    /// `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`,
+    /// `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`).
+    pub database_env: Vec<(String, String)>,
 }
 ```
 
-- **Responsibility:** Holds optional non-security configuration supplied by the application. The package fixes everything security- and lifecycle-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. `extra_env` is restricted to an explicit, narrow v0.1.0 allowlist of non-security metadata keys: **`APP_NAME` only** (the only non-fixed variable used by the POC). Any key not on the allowlist — including `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`, and `DB_CONNECTION` — is rejected. `extra_env` therefore cannot override fixed package configuration or other framework/lifecycle assumptions. Additional keys must be added explicitly to the allowlist in a future version after security/lifecycle review; callers cannot extend it.
+- **Responsibility:** Holds optional application configuration supplied by the application. The package fixes everything security- and lifecycle-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. Inputs are separated into two explicit, reviewed v0.1.0 allowlists:
+  - `extra_env` accepts only non-security metadata keys: **`APP_NAME` only** (the only non-fixed variable used by the POC).
+  - `database_env` accepts only reviewed Laravel Rust 0.6.0 database connection keys: **`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`**. This is the supported v0.1.0 mechanism for configuring the application's default database connection (for example a SQLite file URL or PostgreSQL/MySQL `DATABASE_URL`, provided the application enables the corresponding Laravel Rust database feature). Named/custom connections beyond Laravel Rust's env-configured default connection remain application/framework-owned and are not configured through this struct in v0.1.0. Database values may contain credentials: they are kept in memory, passed only into the isolated application environment, and must never be logged or echoed in errors (M12).
+  Any key not on the relevant allowlist — including fixed package keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`) — is rejected. Neither input can override fixed package configuration or other framework/lifecycle assumptions. Additional keys must be added explicitly to the appropriate allowlist in a future version after security/lifecycle review; callers cannot extend either allowlist.
 - **Why public:** Callers must construct it to create a `DesktopServer`. It is the configuration seam.
 - **Owner:** The application constructs it; `DesktopServer` borrows/consumes it at `start()`.
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
-- **Error behavior:** None (infallible struct). Validation of `extra_env` against the allowlist happens inside `start()`; any rejected key surfaces as `DesktopError::Startup` before the application boots.
+- **Error behavior:** None (infallible struct). Validation of `extra_env` and `database_env` against their allowlists happens inside `start()`; any rejected key surfaces as `DesktopError::Startup` before the application boots.
 
-> **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so **persistent encryption-dependent state is unsupported across launches** (persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches). Ordinary unencrypted persistent storage may still work, depending on the application's storage configuration. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output.
+> **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so **persistent encryption-dependent state is unsupported across launches** (persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches). Ordinary unencrypted persistent storage may still work when the application configures its database through `database_env` above. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output.
 
-> **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only the allowlisted `extra_env`; overrides of security-relevant values are deliberately not exposed. Extending the allowlist or adding explicit override fields is deferred to a future version with security review.
+> **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only the reviewed allowlists (`extra_env`: `APP_NAME`; `database_env`: database connection settings); overrides of security-relevant values are deliberately not exposed. Extending the allowlists or adding explicit override fields is deferred to a future version with security review.
 
 ### 4.2 `DesktopServer`
 
@@ -91,7 +104,7 @@ impl DesktopServer {
 
 - **Responsibility:** The single entry point. `new` stores the config; `start` performs the full boot sequence:
   1. Bind the ephemeral loopback listener `127.0.0.1:0` internally (binding is an implementation detail of `start`, not a caller-facing step), derive `APP_URL`/`origin`.
-  2. Validate `extra_env` against the allowlist, then build isolated `Env` (allowlisted `extra_env` values applied; fixed values and `APP_URL` from bound port take precedence).
+  2. Validate `extra_env` and `database_env` against their reviewed allowlists, then build isolated `Env` (allowlisted metadata and database values applied; fixed package values and `APP_URL` from bound port take precedence).
   3. `ApplicationBuilder::try_create()` → `boot().await` → `init_logging()` (retain `LogGuard`; degrade on `AlreadyInstalled`).
   4. `into_router()` → `axum::serve(listener, router).with_graceful_shutdown(...)` spawned on `tauri::async_runtime`.
   5. Return `ServerHandle` owning task + guard + shutdown sender. The dynamic `base_url`/`origin` are available via the returned handle.
@@ -106,7 +119,7 @@ impl DesktopServer {
 
 > **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** and the caller owns cleanup: it must explicitly call `server.shutdown()` rather than drop the `ServerHandle` (dropping detaches the server task and drops the `LogGuard` while the task may still run). This mirrors the POC and keeps the entry point deterministic.
 
-### 4.4 `ServerHandle`
+### 4.3 `ServerHandle`
 
 ```rust
 pub struct ServerHandle { /* private fields */ }
@@ -123,11 +136,11 @@ impl ServerHandle {
 - **Why public:** It is the only way to shut down cleanly and the only source of the bound `base_url`/`origin` after start. It must be public so Tauri `setup`/main can hold it across the event loop.
 - **Owner:** Returned by `DesktopServer::start`; consumed by `shutdown(self)`. On unconfirmed termination, `shutdown()` returns the handle **still owned** (inside `ShutdownError::Unconfirmed`) so the caller cannot accidentally drop it.
 - **Lifecycle:** `start()` → `shutdown(self)`. After a confirmed shutdown (Ok or confirmed error), the handle is consumed and the `LogGuard` is dropped. After an unconfirmed shutdown, the caller retains the handle and may retry `shutdown()` or let the process exit.
-- **Error behavior:** `ShutdownError` (see §4.6):
+- **Error behavior:** `ShutdownError` (see §4.5):
   - `ShutdownError::Server(DesktopError)` — termination confirmed; server reported an error during graceful drain.
   - `ShutdownError::Unconfirmed { error, server }` — double timeout; the task may still be running; `server` is the still-owned `ServerHandle` (boxed). Dropping it detaches the task and drops the `LogGuard`; process exit is the final cutoff.
 
-### 4.5 `wait_for_ready`
+### 4.4 `wait_for_ready`
 
 ```rust
 pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> std::io::Result<()>;
@@ -139,7 +152,7 @@ pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> 
 - **Lifecycle:** One-shot async operation; completes when ready or times out.
 - **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not an exact HTTP loopback origin: scheme `http`, host IPv4 `127.0.0.1`, an explicit nonzero port, no credentials, no query, no fragment, and an empty path (the base origin only). Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
 
-### 4.6 Error types
+### 4.5 Error types
 
 ```rust
 pub enum DesktopError {
@@ -174,6 +187,13 @@ use std::time::Duration;
 // 1. Configure (security-relevant defaults fixed by the package).
 let config = DesktopConfig {
     extra_env: Vec::new(),
+    // Optional reviewed database allowlist; the application must enable the
+    // matching Laravel Rust database feature (e.g. `database-sqlite`):
+    // database_env: vec![
+    //     ("DB_CONNECTION".into(), "sqlite".into()),
+    //     ("DATABASE_URL".into(), "sqlite://storage/app.sqlite?mode=rwc".into()),
+    // ],
+    database_env: Vec::new(),
 };
 
 // 2. Bootstrap and start serving (runs on tauri::async_runtime).
@@ -216,15 +236,20 @@ if let Err(error) = wait_for_ready(origin, Duration::from_secs(10)).await {
     return Err(error.into());
 }
 
-// 5. (Tauri) open the WebView on `origin`; on exit, shut down:
+// 5. (Tauri) the application opens the WebView on `origin` using the
+// mandatory integration requirements below; on exit, shut down:
 server.shutdown().await?; // consumes handle; drops LogGuard on confirmed termination
 ```
 
-Tauri integration shape (not part of this crate's API, shown for context):
+The following Tauri integration code is owned and required by the **application**; it is not provided or enforced by this crate's API. Omitting the navigation/popup guards or Tauri hardening leaves the WebView unprotected (`docs/architecture.md` §3.3 and §9):
 
 ```rust
 tauri::Builder::default()
+    // Application tauri.conf.json must also set `withGlobalTauri: false` and
+    // avoid unnecessary capabilities/commands.
     .setup(move |app| {
+        // REQUIRED: create the WebView on the bound origin and install the
+        // exact-origin navigation guard and popup denial.
         WebviewWindowBuilder::new(app, "main", WebviewUrl::External(entry_url))
             .on_navigation(move |url| is_allowed_navigation(&origin, url))
             .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -269,10 +294,10 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; package holds `LogGuard`; public API only. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
-| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory cache/session/queue. `extra_env` is restricted to an explicit v0.1.0 allowlist (`APP_NAME`); any other key (including `DB_CONNECTION` and all fixed keys) is rejected with `DesktopError::Startup`. |
-| Error handling | `DesktopError` (startup/I/O) vs `ShutdownError` (confirmed vs unconfirmed); `Unconfirmed` forces explicit retention/retry decision. |
+| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory cache/session/queue. `extra_env` is restricted to a reviewed v0.1.0 allowlist (`APP_NAME`); `database_env` is restricted to the reviewed database allowlist (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). Any other key (including all fixed keys) is rejected with `DesktopError::Startup`. |
+| Error handling | `DesktopError::{Io, Startup, Runtime}` covers start/server-task failures; `ShutdownError` distinguishes confirmed `Server` errors from `Unconfirmed` handling; `Unconfirmed` forces explicit retention/retry decision. |
 | Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle; process exit as final cutoff. |
-| Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. |
+| Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. The application owns WebView creation and must enforce navigation/popup guards and Tauri hardening; the crate API does not. |
 | Async runtime compatibility | Compatible with Tauri's global multi-thread Tokio runtime; does not require `#[tokio::main]`. |
 | Testability | `wait_for_ready()` and `DesktopError` are independently testable; `DesktopServer::start`'s logging installation is an internal test seam (the POC's `install_logging` flag) and is not exposed through `DesktopConfig`. |
 
@@ -281,10 +306,11 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 ## 7. Open questions (recorded, not expanded)
 
 1. **Should `DesktopServer::start` wait for readiness internally?** The proposal keeps them separate so callers control the timeout. Counter-argument: a combined `start_and_wait` reduces misuse. Deferred to implementation PR.
-2. **Should `DesktopConfig` allow overriding `APP_ENV`/`APP_DEBUG`/`LOG_LEVEL` or adding more `extra_env` keys?** v0.1.0 fixes security/lifecycle values and allowlists only `APP_NAME` in `extra_env`. A future version may add explicit, audited override fields or extend the allowlist after review.
+2. **Should `DesktopConfig` allow overriding `APP_ENV`/`APP_DEBUG`/`LOG_LEVEL` or adding more `extra_env`/`database_env` keys?** v0.1.0 fixes security/lifecycle values and restricts inputs to the reviewed allowlists (`APP_NAME`; the Laravel Rust database connection keys). A future version may add explicit, audited override fields or extend the allowlists after review.
 3. **Default timeouts:** The POC uses `SHUTDOWN_TIMEOUT = 5s` (worst-case `10s`) and startup `10s`. Are these acceptable for all desktop platforms? Unverified on Windows/macOS.
 4. **Multiple `DesktopServer` instances per process:** Two instances bind different ephemeral ports; only the first can install the global `LogGuard` (subsequent ones degrade to `AlreadyInstalled`). Is simultaneous multi-instance support required? Untested.
 5. **Authentication hook:** No auth primitive exists in v0.1.0. A future version needs a way for applications to register middleware/auth on mutating routes — outside this crate (application responsibility) or via a Laravel Rust API that does not yet exist.
+6. **WebView integration helper:** Should a future version provide a Tauri integration helper that installs the exact-origin navigation guard and popup denial? v0.1.0 keeps WebView creation application-owned as a mandatory integration requirement (`docs/architecture.md` §9); the crate API cannot enforce it today.
 
 ---
 
@@ -294,4 +320,3 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 - Signatures are illustrative; actual types/traits may differ in the implementation PR.
 - Error types use `Box<ServerHandle>` in `Unconfirmed` to make retention explicit (mirrors the POC's proven `ShutdownError::Unconfirmed`).
 - Async functions are designed to run on `tauri::async_runtime`, not a crate-owned Tokio runtime (single-runtime principle from `docs/architecture.md` §10).
-- The untracked `AUDIT-INDEPENDENT-SERVER-LIFECYCLE.md` is preserved and not overwritten.
