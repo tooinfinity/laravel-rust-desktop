@@ -231,9 +231,9 @@ None of the above is implemented or specified beyond these requirements. Do not 
 
 ---
 
-## 7. Summary of guarantees vs. assumptions
+## 7. Summary of proposed controls vs. assumptions
 
-| Guaranteed by design (v0.1.0) | Assumed / accepted risk | Not provided (unresolved) |
+| Proposed v0.1.0 controls (not yet implemented) | Assumed / accepted risk | Not provided (unresolved) |
 |-------------------------------|-------------------------|---------------------------|
 | Loopback-only bind; remote unreachable | Local processes can reach the port | Transport-level caller authentication |
 | Exact-origin WebView navigation | Compromised WebView is same-origin | WebView login/session/token flow |
