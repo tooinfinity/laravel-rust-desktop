@@ -218,10 +218,20 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - Startup failure (`try_create`, `boot`, `init_logging`, bind) returns `DesktopError::Startup`; any owned resources are cleaned up before returning. No `ServerHandle` is returned and nothing is left running.
 - **Readiness timeout leaves the server running.** The caller owns cleanup: it must explicitly call `ServerHandle::shutdown()` rather than drop the handle (dropping detaches the server task and drops the `LogGuard` while the task may still run). Required sequence after `wait_for_ready` returns an error:
   ```rust
-  if let Err(error) = wait_for_ready(origin, timeout).await {
-      let _ = server.shutdown().await; // explicit cleanup
-      return Err(error.into());
+  match server.shutdown().await {
+      Ok(()) => {}
+      Err(ShutdownError::Server(e)) => {
+          // Termination confirmed; the server error is reported elsewhere.
+          let _ = e;
+      }
+      Err(ShutdownError::Unconfirmed { server, .. }) => {
+          // The task may still be running. Retry shutdown; a second unconfirmed
+          // result requires retaining `server` or calling process::exit as the
+          // final cutoff — do not discard the handle.
+          let _ = server.shutdown().await;
+      }
   }
+  return Err(error.into());
   ```
 - Shutdown that cannot confirm termination returns `ShutdownError::Unconfirmed` with the still-owned `ServerHandle`; dropping that handle would detach the task and drop the `LogGuard`. Process exit is the only remaining cutoff.
 
@@ -234,7 +244,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 | Bind address / port | Package | `127.0.0.1:0` fixed; non-loopback rejected | Implemented (POC pattern) |
 | `APP_URL` | Package | Derived from bound port, set before `try_create()` | Implemented (POC pattern) |
 | `APP_ENV`, `APP_DEBUG` | Package (defaults) | `production`, `false`; overridable via explicit config | Proposed |
-| `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) |
+| `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — ephemeral state only; no cross-launch key persistence |
 | Cache/session/queue | Package | In-memory drivers | Implemented (POC pattern) |
 | Logging channel/level | Package | `stderr`/`warn` via `init_logging()` | Implemented (POC pattern) |
 | Health path | Laravel Rust | `/up` compiled into router | Consumed by package |
@@ -256,7 +266,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - WebView loads the loopback origin; navigation restricted to exact origin; popups denied.
 - Two-phase bounded graceful shutdown with unconfirmed-handle retention.
 - `LogGuard` held for backend lifetime; degraded `AlreadyInstalled` path.
-- Isolated environment; fresh `APP_KEY` per instance; no ambient `.env` leakage.
+- Isolated environment; fresh `APP_KEY` per instance (ephemeral state only — not suitable for persistent encrypted data across launches); no ambient `.env` leakage.
 - Error types for startup/shutdown; `ServerHandle` self-consuming `shutdown()`.
 
 ### Deferred (post-v0.1.0)
@@ -264,6 +274,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - Connection limits, idle timeout, request-body timeout/`408`, forced shutdown cutoff — require Laravel Rust public server-lifecycle APIs.
 - Background-task tracking, shutdown ticks, `Host::Server` context, database pool shutdown — private in Laravel Rust 0.6.0.
 - Concrete authentication mechanism for local API endpoints.
+- Persisted `APP_KEY` / cross-launch encrypted application state — v0.1.0 generates a fresh key per instance, so encrypted data does not survive a restart.
 - Mobile, WebView2/WKWebView verification, packaging/updater, tray, notifications.
 - Unix-domain socket binding.
 

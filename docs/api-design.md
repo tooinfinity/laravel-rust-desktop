@@ -38,6 +38,7 @@ The API does **not** provide:
 - Connection limits, idle timeout, body timeout/`408`, forced shutdown cutoff, background-task/tick/DB shutdown coordination (all unavailable from Laravel Rust 0.6.0 public APIs).
 - Authentication primitives, CSRF helpers, TLS, or Unix-domain socket support.
 - Mobile support or a `#[tokio::main]`-based runtime.
+- A persisted `APP_KEY` / cross-launch encrypted application state (v0.1.0 generates a fresh key per instance, supporting ephemeral state only).
 
 ---
 
@@ -65,11 +66,13 @@ pub struct DesktopConfig {
 }
 ```
 
-- **Responsibility:** Holds optional configuration supplied by the application. The package fixes everything security-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory drivers, fresh `APP_KEY`. `extra_env` lets applications add non-security-critical env (audited, not silently overriding `APP_URL`/`APP_KEY`).
+- **Responsibility:** Holds optional configuration supplied by the application. The package fixes everything security-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory drivers, and a fresh `APP_KEY` per instance. `extra_env` lets applications add non-security-critical env (audited, not silently overriding `APP_URL`/`APP_KEY`).
 - **Why public:** Callers must construct it to create a `DesktopServer`. It is the configuration seam.
 - **Owner:** The application constructs it; `DesktopServer` borrows/consumes it at `start()`.
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
 - **Error behavior:** None (infallible struct). Validation of `extra_env` (e.g. refusing `APP_URL` overrides) happens inside `start()` and surfaces as `DesktopError::Startup`.
+
+> **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so v0.1.0 supports only **ephemeral application state** — persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output. If v0.1.0 is used for anything beyond ephemeral state, this limitation must be documented to consumers.
 
 > **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only `extra_env`; overrides of security-relevant values are deliberately not exposed.
 
@@ -131,7 +134,7 @@ pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> 
 - **Why public:** Readiness is a cross-cutting concern; callers (Tauri `setup`, tests) need it without re-implementing the probe. It is a free function (no state) so it is easy to unit-test and mock.
 - **Owner:** None (stateless). The caller supplies `origin` and `timeout`.
 - **Lifecycle:** One-shot async operation; completes when ready or times out.
-- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not `http://127.0.0.1:<port>`. Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
+- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not an exact HTTP loopback origin: scheme `http`, host IPv4 `127.0.0.1`, an explicit nonzero port, no credentials, no query, no fragment, and an empty path (the base origin only). Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
 
 ### 4.6 Error types
 
@@ -161,7 +164,7 @@ pub enum ShutdownError {
 ## 5. Illustrative usage
 
 ```rust
-use laravel_rust_desktop::{DesktopConfig, DesktopServer, wait_for_ready};
+use laravel_rust_desktop::{DesktopConfig, DesktopServer, ShutdownError, wait_for_ready};
 use std::time::Duration;
 
 // 1. Configure (security-relevant defaults fixed by the package).
@@ -180,10 +183,23 @@ let server = match DesktopServer::new(config).start().await {
 let origin = server.origin(); // http://127.0.0.1:<port>
 
 // 4. Wait for readiness before opening the WebView.
-// On timeout the server remains running: the caller must shut it down explicitly.
+// On timeout the server remains running: the caller must shut it down explicitly,
+// and must not discard a ShutdownError::Unconfirmed (which still owns the handle).
 if let Err(error) = wait_for_ready(origin, Duration::from_secs(10)).await {
     // Readiness failed: shut down the server rather than dropping the handle.
-    let _ = server.shutdown().await;
+    match server.shutdown().await {
+        Ok(()) => {}
+        Err(ShutdownError::Server(e)) => {
+            // Termination confirmed; the server error is reported elsewhere.
+            let _ = e;
+        }
+        Err(ShutdownError::Unconfirmed { server, .. }) => {
+            // The task may still be running. Retry shutdown; a second unconfirmed
+            // result requires retaining `server` or calling process::exit as the
+            // final cutoff — do not discard the handle.
+            let _ = server.shutdown().await;
+        }
+    }
     return Err(error.into());
 }
 
@@ -206,7 +222,17 @@ tauri::Builder::default()
     .run_return(|_handle, event| { /* ... */ });
 
 // event loop exited → shutdown the backend (blocks safely now)
-tauri::async_runtime::block_on(server.shutdown())?;
+match tauri::async_runtime::block_on(server.shutdown()) {
+    Ok(()) => {}
+    Err(ShutdownError::Server(e)) => {
+        eprintln!("server shutdown reported: {e}");
+    }
+    Err(ShutdownError::Unconfirmed { server, .. }) => {
+        // Retain the handle or call process::exit as the final cutoff; do not
+        // drop the handle, which would detach the task and drop the LogGuard.
+        let _ = server.shutdown().await;
+    }
+}
 ```
 
 ---
