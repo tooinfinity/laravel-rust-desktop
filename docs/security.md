@@ -170,7 +170,14 @@ Tauri config: `withGlobalTauri: false`, empty `capabilities`, no permissions, no
 
 Laravel Rust CSRF protection (if any) is route/middleware configured by the application. The POC uses in-memory session (`SESSION_DRIVER=memory`) and shows no CSRF middleware.
 
-**Position:** For a desktop backend whose only intended client is the same-origin WebView, CSRF tokens are optional unless the WebView loads third-party content (which M4 prevents). If mutating routes are exposed without authentication, CSRF is moot because any local process can forge requests directly. Authentication (M11) precedes CSRF in the threat priority.
+**Position:** CSRF protection is **not optional solely because the WebView is intended to be same-origin**. An external website opened in the user's regular browser may attempt cross-origin requests to the loopback server, and browsers automatically attach session cookies to those requests. Application-level authentication does not automatically prevent CSRF: cookie/session authentication relies on ambient browser credentials (which the browser sends automatically), whereas bearer-token authentication (token in an `Authorization` header) is non-ambient and not automatically attached.
+
+Therefore:
+
+- **Cookie/session-authenticated mutating routes require CSRF protection.** If mutating routes (`POST`, `PUT`, `DELETE`, etc.) are authenticated with cookies/sessions, CSRF tokens (or an equivalent same-site/request-origin check) must be enforced, independent of whether the WebView loads third-party content.
+- **Non-ambient bearer-token authentication** (token sent explicitly by client code, not a cookie the browser attaches automatically) does not carry the same CSRF exposure, but this is a separate authentication decision from session-based auth.
+
+Since authentication itself is unresolved for v0.1.0 (M11), CSRF requirements are correspondingly deferred: document the chosen authentication mechanism before deciding whether CSRF protection applies. If the application chooses cookie/session auth for mutating routes, CSRF protection is required; if it chooses non-ambient bearer tokens or avoids mutating routes entirely, CSRF may be unnecessary. Do not present CSRF as optional based only on WebView same-origin intent.
 
 ### 5.9 CSP and WebView content restrictions
 
