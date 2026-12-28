@@ -30,7 +30,7 @@ It establishes a technically justified design baseline **before** production imp
 
 ## 2. Evidence base: POC proves, architecture proposes, unverified
 
-The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = false`) depends on `laravel-rust = "=0.6.0"` and `tauri = "=2.13.1"`. All 13 POC tests pass and a headless WebView smoke test is available.
+The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = false`) depends on `laravel-rust = "=0.6.0"` and `tauri = "=2.13.1"`. All 8 POC tests pass and a headless WebView smoke test is available.
 
 | Area | What the POC proves | What this architecture proposes | What remains unverified |
 |------|---------------------|---------------------------------|-------------------------|
@@ -154,7 +154,7 @@ The POC proves steps 1–4, 6–9, and 10. Step 5 (`init_logging` + guard retent
 
 - `APP_URL` is set to the bound loopback base URL (`http://127.0.0.1:<port>`) **before** `try_create()`, so Laravel's URL generation, redirect logic, and health-check origin all use the dynamic port.
 - The environment is isolated from ambient variables and `.env` files to prevent accidental changes to the security posture (the POC does this via `Env::from_iter` + `replace_env`).
-- `APP_ENV=production`, `APP_DEBUG=false` are defaults for the desktop backend; applications may override through an explicit, audited configuration mechanism (deferred to v0.1.0+ design).
+- `APP_ENV=production`, `APP_DEBUG=false` are fixed by the package for v0.1.0; overrides are deferred to a future version.
 
 ---
 
@@ -252,7 +252,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 |---------------|-------|-----------|---------------|
 | Bind address / port | Package | `127.0.0.1:0` fixed; non-loopback rejected | Implemented (POC pattern) |
 | `APP_URL` | Package | Derived from bound port, set before `try_create()` | Implemented (POC pattern) |
-| `APP_ENV`, `APP_DEBUG` | Package (defaults) | `production`, `false`; overridable via explicit config | Proposed |
+| `APP_ENV`, `APP_DEBUG` | Package (fixed) | `production`/`false`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
 | `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — ephemeral state only; no cross-launch key persistence |
 | Cache/session/queue | Package | In-memory drivers | Implemented (POC pattern) |
 | Logging channel/level | Package | `stderr`/`warn` via `init_logging()` | Implemented (POC pattern) |

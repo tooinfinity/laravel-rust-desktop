@@ -45,7 +45,7 @@ It proves loopback bind, `Application::into_router()` served with `axum::serve`,
 navigation restrictions, popup denial, and graceful in-flight-request drain.
 
 ```sh
-# Focused lifecycle/security tests (13 tests)
+# Focused lifecycle/security tests (8 tests)
 cargo test --manifest-path poc/Cargo.toml
 ```
 
