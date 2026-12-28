@@ -125,7 +125,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 The package performs these steps **before** Tauri owns the event loop, using `tauri::async_runtime::block_on` for async work:
 
 1. **Bind loopback.** `BoundLoopback::bind()` binds `StdTcpListener` on `127.0.0.1:0`, sets it non-blocking, reads the assigned port, and builds `base_url` (`http://127.0.0.1:<port>`) and `origin` (`Url`). Binding before Laravel configures reserves the port and lets `APP_URL` contain the real dynamic port.
-2. **Configure environment.** Build an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, `APP_URL=<base_url>`, in-memory cache/session/queue, and `LOG_CHANNEL=stderr`.
+2. **Configure environment.** Validate `DesktopConfig::extra_env` against the explicit v0.1.0 allowlist (`APP_NAME` only; any other key returns `DesktopError::Startup` before boot), then build an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, `APP_URL=<base_url>`, in-memory cache/session/queue, and `LOG_CHANNEL=stderr`. Allowlisted values cannot override these fixed settings.
 3. **Construct application.** `ApplicationBuilder::try_create()` → `Application`.
 4. **Boot.** `application.boot().await`.
 5. **Initialize logging.** `application.init_logging()` returns a `LogGuard`; the package holds it for the entire backend lifetime. If a subscriber is already installed (`AlreadyInstalled`), logging degrades gracefully to the existing subscriber rather than failing startup.
@@ -153,7 +153,7 @@ The POC proves steps 1–4, 6–9, and 10. Step 5 (`init_logging` + guard retent
 ## 7. `APP_URL` configuration
 
 - `APP_URL` is set to the bound loopback base URL (`http://127.0.0.1:<port>`) **before** `try_create()`, so Laravel's URL generation, redirect logic, and health-check origin all use the dynamic port.
-- The environment is isolated from ambient variables and `.env` files to prevent accidental changes to the security posture (the POC does this via `Env::from_iter` + `replace_env`).
+- The environment is isolated from ambient variables and `.env` files to prevent accidental changes to the security posture (the POC does this via `Env::from_iter` + `replace_env`). `extra_env` is allowlist-only (`APP_NAME`); any other key is rejected, so it cannot override fixed configuration.
 - `APP_ENV=production`, `APP_DEBUG=false` are fixed by the package for v0.1.0; overrides are deferred to a future version.
 
 ---
@@ -254,8 +254,9 @@ These are deferred capabilities (§13). The package must not claim it performs t
 | `APP_URL` | Package | Derived from bound port, set before `try_create()` | Implemented (POC pattern) |
 | `APP_ENV`, `APP_DEBUG` | Package (fixed) | `production`/`false`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
 | `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — persistent encryption-dependent state unsupported across launches; no cross-launch key persistence |
-| Cache/session/queue | Package | In-memory drivers | Implemented (POC pattern) |
+| Cache/session/queue | Package | In-memory drivers; not overridable through `extra_env` | Implemented (POC pattern) |
 | Logging channel/level | Package (fixed) | `stderr`/`warn` via `init_logging()`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
+| Additional env (`extra_env`) | Package (allowlist) / Application (values) | Explicit v0.1.0 allowlist: `APP_NAME` only; any other key (e.g. `DB_CONNECTION`) rejected with `DesktopError::Startup` | Fixed allowlist (v0.1.0) |
 | Health path | Laravel Rust | `/up` compiled into router | Consumed by package |
 | Routes (business) | Application | Registered by the application's routing | Application responsibility |
 | Authentication | Application | Route/middleware-level; not provided by package | Requirement, unresolved |
@@ -275,7 +276,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - WebView loads the loopback origin; navigation restricted to exact origin; popups denied.
 - Two-phase bounded graceful shutdown with unconfirmed-handle retention.
 - `LogGuard` held for backend lifetime; degraded `AlreadyInstalled` path.
-- Isolated environment; fresh `APP_KEY` per instance (persistent encryption-dependent state unsupported across launches; ordinary unencrypted persistent storage may still work depending on application storage configuration); no ambient `.env` leakage.
+- Isolated environment; allowlisted `extra_env` (`APP_NAME` only); fresh `APP_KEY` per instance (persistent encryption-dependent state unsupported across launches; ordinary unencrypted persistent storage may still work depending on application storage configuration); no ambient `.env` leakage.
 - Error types for startup/shutdown; `ServerHandle` self-consuming `shutdown()`.
 
 ### Deferred (post-v0.1.0)

@@ -62,19 +62,21 @@ For each item: responsibility, why public, owner, lifecycle, error behavior.
 
 ```rust
 pub struct DesktopConfig {
+    /// Additional environment variables; only keys on the v0.1.0 allowlist
+    /// (`APP_NAME`) are accepted.
     pub extra_env: Vec<(String, String)>,
 }
 ```
 
-- **Responsibility:** Holds optional configuration supplied by the application. The package fixes everything security-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory drivers, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. `extra_env` lets applications pass additional variables; any variable other than the reserved keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`) is accepted without validation. **Such variables are caller-responsible:** the package does not classify them as security-critical or not, and an application could unintentionally override security-related framework or application configuration through them. Callers should treat `extra_env` as an escape hatch, not as an inherently safe boundary.
+- **Responsibility:** Holds optional non-security configuration supplied by the application. The package fixes everything security- and lifecycle-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. `extra_env` is restricted to an explicit, narrow v0.1.0 allowlist of non-security metadata keys: **`APP_NAME` only** (the only non-fixed variable used by the POC). Any key not on the allowlist — including `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`, and `DB_CONNECTION` — is rejected. `extra_env` therefore cannot override fixed package configuration or other framework/lifecycle assumptions. Additional keys must be added explicitly to the allowlist in a future version after security/lifecycle review; callers cannot extend it.
 - **Why public:** Callers must construct it to create a `DesktopServer`. It is the configuration seam.
 - **Owner:** The application constructs it; `DesktopServer` borrows/consumes it at `start()`.
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
-- **Error behavior:** None (infallible struct). Validation of `extra_env` (rejecting any reserved key) happens inside `start()` and surfaces as `DesktopError::Startup`.
+- **Error behavior:** None (infallible struct). Validation of `extra_env` against the allowlist happens inside `start()`; any rejected key surfaces as `DesktopError::Startup` before the application boots.
 
 > **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so **persistent encryption-dependent state is unsupported across launches** (persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches). Ordinary unencrypted persistent storage may still work, depending on the application's storage configuration. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output.
 
-> **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only `extra_env`; overrides of security-relevant values are deliberately not exposed. Any variables passed through `extra_env` remain caller-responsible.
+> **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only the allowlisted `extra_env`; overrides of security-relevant values are deliberately not exposed. Extending the allowlist or adding explicit override fields is deferred to a future version with security review.
 
 ### 4.2 `DesktopServer`
 
@@ -89,7 +91,7 @@ impl DesktopServer {
 
 - **Responsibility:** The single entry point. `new` stores the config; `start` performs the full boot sequence:
   1. Bind the ephemeral loopback listener `127.0.0.1:0` internally (binding is an implementation detail of `start`, not a caller-facing step), derive `APP_URL`/`origin`.
-  2. Build isolated `Env` (with `extra_env` applied, `APP_URL` forced from bound port).
+  2. Validate `extra_env` against the allowlist, then build isolated `Env` (allowlisted `extra_env` values applied; fixed values and `APP_URL` from bound port take precedence).
   3. `ApplicationBuilder::try_create()` → `boot().await` → `init_logging()` (retain `LogGuard`; degrade on `AlreadyInstalled`).
   4. `into_router()` → `axum::serve(listener, router).with_graceful_shutdown(...)` spawned on `tauri::async_runtime`.
   5. Return `ServerHandle` owning task + guard + shutdown sender. The dynamic `base_url`/`origin` are available via the returned handle.
@@ -267,7 +269,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; package holds `LogGuard`; public API only. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
-| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory drivers. `extra_env` accepts additional variables caller-responsibly; the reserved keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`) are rejected. |
+| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory cache/session/queue. `extra_env` is restricted to an explicit v0.1.0 allowlist (`APP_NAME`); any other key (including `DB_CONNECTION` and all fixed keys) is rejected with `DesktopError::Startup`. |
 | Error handling | `DesktopError` (startup/I/O) vs `ShutdownError` (confirmed vs unconfirmed); `Unconfirmed` forces explicit retention/retry decision. |
 | Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle; process exit as final cutoff. |
 | Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. |
@@ -279,7 +281,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 ## 7. Open questions (recorded, not expanded)
 
 1. **Should `DesktopServer::start` wait for readiness internally?** The proposal keeps them separate so callers control the timeout. Counter-argument: a combined `start_and_wait` reduces misuse. Deferred to implementation PR.
-2. **Should `DesktopConfig` allow overriding `APP_ENV`/`APP_DEBUG`/`LOG_LEVEL`?** v0.1.0 exposes only `extra_env`; security-relevant values are forced by the package. A future version may add explicit, audited override fields.
+2. **Should `DesktopConfig` allow overriding `APP_ENV`/`APP_DEBUG`/`LOG_LEVEL` or adding more `extra_env` keys?** v0.1.0 fixes security/lifecycle values and allowlists only `APP_NAME` in `extra_env`. A future version may add explicit, audited override fields or extend the allowlist after review.
 3. **Default timeouts:** The POC uses `SHUTDOWN_TIMEOUT = 5s` (worst-case `10s`) and startup `10s`. Are these acceptable for all desktop platforms? Unverified on Windows/macOS.
 4. **Multiple `DesktopServer` instances per process:** Two instances bind different ephemeral ports; only the first can install the global `LogGuard` (subsequent ones degrade to `AlreadyInstalled`). Is simultaneous multi-instance support required? Untested.
 5. **Authentication hook:** No auth primitive exists in v0.1.0. A future version needs a way for applications to register middleware/auth on mutating routes — outside this crate (application responsibility) or via a Laravel Rust API that does not yet exist.

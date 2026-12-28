@@ -10,7 +10,7 @@
 
 This document defines the security model and threat boundaries for `laravel-rust-desktop` v0.1.0. It establishes what the design protects, what it assumes, what it explicitly does **not** protect, and what remains an unresolved decision.
 
-The core premise: **laravel-rust-desktop serves a Laravel Rust application over loopback HTTP to a local Tauri WebView.** The threat model is therefore a **local-desktop** model: the server is reachable only by processes on the same machine, and the WebView is the intended client.
+The core premise: **laravel-rust-desktop serves a Laravel Rust application over loopback HTTP to a local Tauri WebView.** The threat model is therefore a **local-desktop** model: the TCP server is directly reachable only by processes on the same machine, and the WebView is the intended client. That does not exclude remote influence: an attacker-controlled website opened in the user's **regular browser** (not the WebView) can induce that browser to send requests to `127.0.0.1:<port>` — a **browser-mediated remote web attacker** (§4.2, §5.8).
 
 ---
 
@@ -29,7 +29,7 @@ The core premise: **laravel-rust-desktop serves a Laravel Rust application over 
 
 > **Loopback-only binding (`127.0.0.1`) does not authenticate local processes.**
 
-A dynamic ephemeral port is still a **listening TCP socket on the loopback interface**. Any local user or process on the same machine can connect to it (e.g. by scanning `127.0.0.1` or by discovering the port). Loopback binding means "only local processes can reach it" — it does **not** mean "only the WebView can reach it."
+A dynamic ephemeral port is still a **listening TCP socket on the loopback interface**. Any local user or process on the same machine can connect to it (e.g. by scanning `127.0.0.1` or by discovering the port). Loopback binding means "only local processes can reach it" — it does **not** mean "only the WebView can reach it." It also does **not** prevent a remote website from inducing the user's regular browser (a local process) to send requests to the loopback listener (browser-mediated attack, §4.2 and §5.8).
 
 This is inherent to any local HTTP desktop server and must be accepted, or mitigated by:
 
@@ -63,20 +63,22 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 | **Local malicious process** (any user process on the same machine) | Can open TCP connections to `127.0.0.1:<ephemeral-port>`; can scan loopback ports | Read or mutate backend state; exfiltrate `APP_KEY`-derived data; issue unauthenticated mutating requests |
 | **Local untrusted user** | Same as above, plus file-system access to logs/stderr | Read application logs; extract request context or secrets from stderr |
 | **Compromised WebView / third-party script** (if navigation restriction is bypassed or third-party content is loaded) | Same-origin to the loopback origin once navigated there | Call the backend API from within the WebView; read responses |
-| **Remote attacker (network)** | **None** — server is loopback-only; not reachable from the network | N/A (out of scope by design) |
+| **Remote attacker (direct network)** | **None for direct connections** — the server binds to `127.0.0.1`; the attacker cannot open a TCP connection to it from another host | N/A (direct network access out of scope by design) |
+| **Browser-mediated remote web attacker** (attacker-controlled web content opened in the user's regular browser, outside the Tauri WebView) | Cannot connect directly, but can cause the user's browser to issue cross-origin requests to `http://127.0.0.1:<port>` when browser policy, cookie attributes (`SameSite`, `Secure`), and port discovery permit it. Browser protections (CORS, Private Network Access, mixed-content rules) restrict what script can read or send, but simple/top-level requests can still reach the server. Responses are normally opaque to the attacker. | CSRF-style state changes, especially against cookie/session-authenticated mutating routes; abuse of ambient browser credentials; probing local endpoints |
 
 ### 4.3 Attack surfaces
 
 | Surface | Description | v0.1.0 control |
 |---------|-------------|----------------|
 | Loopback TCP listener | Ephemeral port on `127.0.0.1`; discoverable by local processes | Loopback-only bind; dynamic port; short-lived process lifetime |
+| Browser-mediated requests to loopback | Attacker-controlled web content in the user's regular browser can send cross-origin requests to `127.0.0.1:<port>` when browser policy and cookie rules permit | Application-level auth (M11) and CSRF protection (M14) on mutating routes; browser CORS/PNA/`SameSite` restrictions are supplementary; package provides none in v0.1.0 |
 | HTTP routes (including mutating endpoints) | Laravel Rust router served via Axum | Application-level auth (deferred — requirement only) |
 | `GET /up` health endpoint | Public within loopback; no auth | Accepted as local-only read surface |
 | WebView navigation | `on_navigation` guard | Exact-origin match; credentials/other schemes/hosts/ports denied |
 | Popup windows | `on_new_window` | `NewWindowResponse::Deny` |
 | Tauri IPC | `__TAURI__` / `__TAURI_INTERNALS__` bridge | `withGlobalTauri: false`; no capabilities; commands allowlisted; default deny proven in POC |
 | Application logging | stderr via `LogGuard`; request spans | Error messages must not leak `APP_KEY`, routes internals, or stack traces (deferred hardening) |
-| Environment | `APP_KEY`, `APP_URL`, env vars | Isolated `Env`; no ambient `.env`/host variable leakage |
+| Environment | `APP_KEY`, `APP_URL`, env vars | Isolated `Env`; no ambient `.env`/host variable leakage; narrow `extra_env` allowlist (`APP_NAME` only; other keys rejected) |
 
 ### 4.4 Mitigations
 
@@ -97,6 +99,8 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 | M11 | Application-level authentication on mutating routes | Requirement — application responsibility, not provided by package |
 | M12 | Sanitized logging / error messages (no secrets, no stack traces) | Requirement — not implemented |
 | M13 | Unix-domain socket binding (future, if framework supports) | Deferred — Laravel Rust 0.6.0 is TCP-only |
+| M14 | CSRF tokens on cookie/session-authenticated mutating routes; `Origin`/`Referer` validation and `SameSite` cookies as complementary defenses | Requirement — application responsibility, not provided by package |
+| M15 | Narrow `extra_env` allowlist (`APP_NAME` only); fixed security/lifecycle configuration cannot be overridden | Proposed for production |
 
 ### 4.5 Known residual risks
 
@@ -108,6 +112,7 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 | R4 | Logs/stderr may contain request context | `LogGuard` writes to stderr; local users can read it | Mitigated by M12 (to be implemented) |
 | R5 | Compromised WebView is same-origin to the backend | Once navigated to loopback origin, scripts in the WebView can call the API | Accepted residual risk; M4/M7 reduce the likelihood of certain compromise paths (remote navigation, some script injection) but do not contain an already-compromised WebView — application-level authorization (M11) is the relevant control for sensitive operations |
 | R6 | No forced shutdown cutoff below framework level | `shutdown_timeout`/`cut_off()` are private in Laravel Rust 0.6.0 | Accepted; documented gap (architecture §11) |
+| R7 | Browser-mediated cross-origin requests from the user's regular browser (CSRF-style attacks) | A remote web attacker cannot connect directly, but can induce the user's regular browser to send requests to `127.0.0.1:<port>` when browser policy, cookie attributes, and port discovery permit; loopback binding and WebView navigation controls do not govern the regular browser; package provides no auth or CSRF protection in v0.1.0 | Accepted residual risk for v0.1.0; requires application-level auth (M11) and CSRF protection (M14) on mutating routes, especially cookie/session-authenticated ones; browser CORS/PNA/`SameSite` protections reduce exposure but are not reliable sole controls |
 
 ---
 
@@ -117,9 +122,9 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 
 The design proposes that the package binds `StdTcpListener` on `127.0.0.1:0`. `BoundLoopback::bind_on()` rejects any address whose IP is not `IPv4 localhost` with `io::ErrorKind::InvalidInput`. `0.0.0.0`, LAN addresses, and IPv6 non-loopback are all rejected.
 
-**Security effect:** The server is not reachable from the network. Remote attackers cannot reach it directly.
+**Security effect:** The server is not directly reachable from the network. Remote attackers cannot open a TCP connection to it from another host.
 
-**Limitation:** Local processes on the same machine can still connect. See §3.
+**Limitation:** Local processes on the same machine can still connect (see §3). Loopback binding also does not stop a remote attacker from inducing the user's regular browser to send requests to `127.0.0.1:<port>` (browser-mediated attack; see §4.2 and §5.8).
 
 ### 5.2 Dynamic port allocation
 
@@ -177,6 +182,8 @@ Therefore:
 - **Cookie/session-authenticated mutating routes require CSRF protection.** If mutating routes (`POST`, `PUT`, `DELETE`, etc.) are authenticated with cookies/sessions, CSRF tokens must be enforced, independent of whether the WebView loads third-party content. SameSite cookie restrictions and server-side `Origin`/`Referer` validation are complementary defenses; they do not replace CSRF tokens on authenticated mutating endpoints. A server-side `Origin` check alone may be acceptable only under a documented threat model where the application explicitly accepts the residual risks of origin-spoofing and same-site request forgery.
 - **Non-ambient bearer-token authentication** (token sent explicitly by client code, not a cookie the browser attaches automatically) does not carry the same CSRF exposure, but this is a separate authentication decision from session-based auth.
 
+**Browser protections and residual risk.** An attacker-controlled page in the regular browser can send simple cross-origin requests (forms, images, navigations) and, depending on browser policy and server headers, other requests. CORS normally prevents the attacker from reading responses, and browser features such as Private Network Access/local network access, mixed-content restrictions, and `SameSite`/`Secure` cookie rules can reduce or block some requests — but these are browser-dependent, outside the application's control, and must not be treated as the sole defense. The WebView navigation guard (M4) and CSP (M7) apply only to the Tauri WebView, not to the user's regular browser. `TrustHosts` (M8) rejects forged `Host` headers (including DNS-rebinding attempts) and server-side `Origin` validation can reject unexpected origins, but neither replaces CSRF tokens on cookie/session-authenticated mutating routes. The residual risk is recorded as R7.
+
 Since authentication itself is unresolved for v0.1.0 (M11), CSRF requirements are correspondingly deferred: document the chosen authentication mechanism before deciding whether CSRF protection applies. If the application chooses cookie/session auth for mutating routes, CSRF protection is required; if it chooses non-ambient bearer tokens or avoids mutating routes entirely, CSRF may be unnecessary. Do not present CSRF as optional based only on WebView same-origin intent.
 
 ### 5.9 CSP and WebView content restrictions
@@ -198,6 +205,7 @@ The index page sets:
 
 - `APP_KEY` is generated fresh per application instance via `Encrypter::generate_key(Cipher::Aes256Cbc)`; never persisted, never read from ambient env.
 - The `Env` is isolated (`replace_env`); ambient `.env` files and host environment variables cannot alter `APP_URL`, `APP_ENV`, `APP_DEBUG`, or security-relevant settings.
+- `extra_env` is validated against an explicit v0.1.0 allowlist (`APP_NAME` only); all other keys — including `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, logging, cache/session/queue, and `DB_CONNECTION` — are rejected with `DesktopError::Startup`, so `extra_env` cannot override fixed security/lifecycle configuration (M15).
 - `APP_ENV=production`, `APP_DEBUG=false` are fixed by the package in v0.1.0; overrides are deferred to a future version.
 
 **Requirement:** Secrets (e.g. future API keys, auth secrets) must not be logged or included in error messages. Logging writes to stderr; local users can read stderr (R4).
@@ -242,10 +250,10 @@ None of the above is implemented or specified beyond these requirements. Do not 
 
 | Proposed v0.1.0 controls (not yet implemented) | Assumed / accepted risk | Not provided (unresolved) |
 |-------------------------------|-------------------------|---------------------------|
-| Loopback-only bind; remote unreachable | Local processes can reach the port | Transport-level caller authentication |
+| Loopback-only bind; no direct remote network reachability | Local processes can reach the port; browser-mediated remote requests can reach it (R7) | Transport-level caller authentication |
 | Exact-origin WebView navigation | Compromised WebView is same-origin | WebView login/session/token flow |
-| Popup denial; IPC default deny | Local log readers (stderr) | CSRF tokens on mutating routes |
+| Popup denial; IPC default deny | Local log readers (stderr) | CSRF tokens on cookie/session-authenticated mutating routes |
 | Dynamic ephemeral port | Port is discoverable locally | Concrete auth mechanism |
-| Isolated env; fresh `APP_KEY` per instance | Unencrypted loopback payloads | Unix-domain socket binding |
+| Isolated env; allowlisted `extra_env`; fresh `APP_KEY` per instance | Unencrypted loopback payloads | Unix-domain socket binding |
 
-**Bottom line:** The v0.1.0 security boundary is **loopback-local**. It protects against remote network attackers and constrains the WebView, but it does **not** authenticate local processes to the HTTP API. Any stronger boundary requires application-level authentication and/or framework support that does not yet exist.
+**Bottom line:** The v0.1.0 security boundary is **loopback-local**. Loopback binding blocks direct remote network connections and WebView restrictions constrain what the WebView loads, but neither prevents browser-mediated requests from the user's regular browser (a remote web attacker acting through the browser, §4.2 and §5.8) nor authenticates local processes to the HTTP API. Any stronger boundary requires application-level authentication and/or framework support that does not yet exist.
