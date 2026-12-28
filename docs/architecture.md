@@ -34,7 +34,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 
 | Area | What the POC proves | What this architecture proposes | What remains unverified |
 |------|---------------------|---------------------------------|-------------------------|
-| Loopback bind | `BoundLoopback::bind()` binds `127.0.0.1:0`, rejects non-loopback and address conflicts; port reserved before boot. | Same mechanism, exposed as a public type. | None — proven. |
+| Loopback bind | `BoundLoopback::bind()` binds `127.0.0.1:0`, rejects non-loopback and address conflicts; port reserved before boot. | Same mechanism, bound internally by `DesktopServer::start` (not caller-facing). | None — proven. |
 | App construction + boot | `try_create()` → `boot()` → `into_router()` works; `APP_URL` set from dynamic port. | Same sequence, plus `init_logging()` with retained `LogGuard`. | `init_logging()` under concurrent subscribers (degraded path proven only in tests). |
 | HTTP serving | `axum::serve` + `with_graceful_shutdown` serves the router on Tauri's runtime; in-flight requests drain. | Same (Approach A). | Connection limits, idle timeout, body timeout — unavailable from public APIs. |
 | Readiness | `GET /up` polling detects readiness and timeouts. | Same. | Readiness under cold boot on slow hardware (Windows WebView2, macOS WKWebView). |
@@ -215,8 +215,14 @@ These are deferred capabilities (§13). The package must not claim it performs t
 
 ### 11.4 Failure handling
 
-- Startup failure (`try_create`, `boot`, `init_logging`, bind) returns `DesktopError::Startup`; any owned `ServerHandle`/guard is cleaned up before returning.
-- Readiness timeout leaves the server running; the caller must explicitly shut down rather than drop the handle (dropping detaches the task).
+- Startup failure (`try_create`, `boot`, `init_logging`, bind) returns `DesktopError::Startup`; any owned resources are cleaned up before returning. No `ServerHandle` is returned and nothing is left running.
+- **Readiness timeout leaves the server running.** The caller owns cleanup: it must explicitly call `ServerHandle::shutdown()` rather than drop the handle (dropping detaches the server task and drops the `LogGuard` while the task may still run). Required sequence after `wait_for_ready` returns an error:
+  ```rust
+  if let Err(error) = wait_for_ready(origin, timeout).await {
+      let _ = server.shutdown().await; // explicit cleanup
+      return Err(error.into());
+  }
+  ```
 - Shutdown that cannot confirm termination returns `ShutdownError::Unconfirmed` with the still-owned `ServerHandle`; dropping that handle would detach the task and drop the `LogGuard`. Process exit is the only remaining cutoff.
 
 ---
@@ -274,11 +280,10 @@ These are deferred capabilities (§13). The package must not claim it performs t
                    ▼
 ┌──────────────────────────────────────────────────────────────┐
 │  laravel-rust-desktop (integration layer)                    │
-│  ├─ BoundLoopback   : bind 127.0.0.1:0, derive APP_URL/origin│
-│  ├─ DesktopServer   : configure, boot, start serving         │
-│  ├─ ServerHandle    : own task + LogGuard, bounded shutdown  │
-│  ├─ wait_for_ready  : GET /up polling                        │
-│  └─ DesktopError    : Startup / Io / Shutdown / Unconfirmed  │
+│  ├─ DesktopServer   : bind 127.0.0.1:0 internally, configure, boot, start serving │
+│  ├─ ServerHandle    : own task + LogGuard, bounded shutdown                        │
+│  ├─ wait_for_ready  : GET /up polling                                             │
+│  └─ DesktopError    : Startup / Io / Shutdown / Unconfirmed                       │
 └──────────────┬────────────────────────────────────────────────┘
                │ serves Axum router (HTTP/1, loopback only)
                ▼

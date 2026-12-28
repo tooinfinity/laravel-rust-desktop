@@ -21,7 +21,7 @@ The core premise: **laravel-rust-desktop serves a Laravel Rust application over 
 3. **Minimal Tauri IPC surface.** `withGlobalTauri: false`; no capability files; no permissions; no custom commands or plugins in v0.1.0. IPC is allowlisted to specific commands only; the default (proven in the POC) is that `__TAURI_INTERNALS__.invoke` calls are denied.
 4. **No transport-layer authentication.** Loopback binding restricts **reachability** to local processes; it does **not** authenticate any caller. There is no TLS, no mTLS, no Unix-domain socket, and no shared secret at the transport layer in v0.1.0.
 5. **Application-owned authentication.** Authentication (if any) on mutating HTTP endpoints is the application's responsibility, implemented at the route/middleware layer. The package provides no auth primitive in v0.1.0.
-6. **Fail closed on startup.** If binding, booting, or readiness fails, the package returns an error and cleans up owned resources rather than exposing a partially-started server.
+6. **Fail closed on startup.** If binding, booting, or `DesktopServer::start()` fails, the package returns an error and cleans up owned resources rather than exposing a partially-started server. Readiness failure (`wait_for_ready` timeout) is a separate concern: the server remains running after a readiness timeout, and the caller owns cleanup — it must explicitly shut down the server rather than drop the handle. See `docs/api-design.md` §4.2 and §4.5 for the required sequence.
 
 ---
 
@@ -80,21 +80,23 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 
 ### 4.4 Mitigations
 
-| # | Mitigation | Status in v0.1.0 |
-|---|------------|-----------------|
-| M1 | Bind `127.0.0.1` only; reject non-loopback (`InvalidInput`) | ✅ Enforced (POC pattern) |
-| M2 | Ephemeral dynamic port (`:0`); no fixed/reserved port | ✅ Enforced (POC pattern) |
-| M3 | Reject address-in-use conflicts; bind before Laravel configures | ✅ Enforced (POC pattern) |
-| M4 | WebView navigation restricted to exact loopback origin | ✅ Enforced (POC pattern) |
-| M5 | Deny new WebView windows/popups | ✅ Enforced (POC pattern) |
-| M6 | `withGlobalTauri: false`; no Tauri capabilities; IPC default deny | ✅ Enforced (POC pattern) |
-| M7 | CSP `default-src 'self'`; `no-store`; `object-src 'none'`; `base-uri 'none'`; `frame-ancestors 'none'` | ✅ Enforced (POC pattern, index page) |
-| M8 | Laravel Rust `TrustHosts` rejects forged `Host` headers with `400` | ✅ Enforced (POC pattern) |
-| M9 | Isolated environment; fresh `APP_KEY` per instance; no `.env` leakage | ✅ Enforced (POC pattern) |
-| M10 | Short-lived server: bind at startup, shutdown on Tauri exit | ✅ Proposed |
-| M11 | Application-level authentication on mutating routes | ⚠️ Requirement only — not provided by package |
-| M12 | Sanitized logging / error messages (no secrets, no stack traces) | ⚠️ Requirement only — not implemented |
-| M13 | Unix-domain socket binding (future, if framework supports) | ❌ Deferred — Laravel Rust 0.6.0 is TCP-only |
+> **Status key:** `Proven in POC` = demonstrated by the feasibility POC (`poc/`), **not** implemented in `laravel-rust-desktop`; `Proposed` = part of this v0.1.0 design, not yet implemented; `Requirement` = must be implemented by the application or a future version; `Deferred` = intentionally out of scope for v0.1.0. None of the controls below are guarantees of the released package until production implementation and tests demonstrate them.
+
+| # | Mitigation | Status |
+|---|------------|--------|
+| M1 | Bind `127.0.0.1` only; reject non-loopback (`InvalidInput`) | Proven in POC; proposed for production |
+| M2 | Ephemeral dynamic port (`:0`); no fixed/reserved port | Proven in POC; proposed for production |
+| M3 | Reject address-in-use conflicts; bind before Laravel configures | Proven in POC; proposed for production |
+| M4 | WebView navigation restricted to exact loopback origin | Proven in POC; proposed for production |
+| M5 | Deny new WebView windows/popups | Proven in POC; proposed for production |
+| M6 | `withGlobalTauri: false`; no Tauri capabilities; IPC default deny | Proven in POC; proposed for production |
+| M7 | CSP `default-src 'self'`; `no-store`; `object-src 'none'`; `base-uri 'none'`; `frame-ancestors 'none'` | Proven in POC; proposed for production (index page) |
+| M8 | Laravel Rust `TrustHosts` rejects forged `Host` headers with `400` | Proven in POC; proposed for production |
+| M9 | Isolated environment; fresh `APP_KEY` per instance; no `.env` leakage | Proven in POC; proposed for production |
+| M10 | Short-lived server: bind at startup, shutdown on Tauri exit | Proposed |
+| M11 | Application-level authentication on mutating routes | Requirement — application responsibility, not provided by package |
+| M12 | Sanitized logging / error messages (no secrets, no stack traces) | Requirement — not implemented |
+| M13 | Unix-domain socket binding (future, if framework supports) | Deferred — Laravel Rust 0.6.0 is TCP-only |
 
 ### 4.5 Known residual risks
 
@@ -113,7 +115,7 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 
 ### 5.1 Loopback-only binding (`127.0.0.1`)
 
-The package binds `StdTcpListener` on `127.0.0.1:0`. `BoundLoopback::bind_on()` rejects any address whose IP is not `IPv4 localhost` with `io::ErrorKind::InvalidInput`. `0.0.0.0`, LAN addresses, and IPv6 non-loopback are all rejected.
+The design proposes that the package binds `StdTcpListener` on `127.0.0.1:0`. `BoundLoopback::bind_on()` rejects any address whose IP is not `IPv4 localhost` with `io::ErrorKind::InvalidInput`. `0.0.0.0`, LAN addresses, and IPv6 non-loopback are all rejected.
 
 **Security effect:** The server is not reachable from the network. Remote attackers cannot reach it directly.
 

@@ -10,7 +10,7 @@
 
 This document proposes the **smallest reasonable public API** for `laravel-rust-desktop` v0.1.0. It is the Rust-side integration layer that lets a Tauri 2 desktop app boot a Laravel Rust application over loopback HTTP and serve it to a local WebView.
 
-The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one loopback-binding type, one readiness helper, and one error type. Every public item is justified by ownership, lifetime, and lifecycle concerns. Nothing here is implemented; signatures are illustrative and subject to change in the first implementation PR.
+The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one readiness helper, and one error type. Every public item is justified by ownership, lifetime, and lifecycle concerns. Nothing here is implemented; signatures are illustrative and subject to change in the first implementation PR.
 
 ---
 
@@ -46,9 +46,8 @@ The API does **not** provide:
 | Type | Kind | Responsibility |
 |------|------|----------------|
 | `DesktopConfig` | struct | Configuration passed to `DesktopServer::new`. Fixed by package: loopback-only, production defaults; extensible via optional env overrides. |
-| `DesktopServer` | struct | Entry point. Owns config; bootstraps the Laravel Rust application and starts serving via `start()`. |
-| `BoundLoopback` | struct | A reserved `127.0.0.1:0` listener + derived `APP_URL`/`origin`. Exposed so callers can bind without booting (useful for tests and for deriving URLs before Tauri starts). |
-| `ServerHandle` | struct | Owning handle to a running server: the task, shutdown signal, and `LogGuard`. Self-consuming `shutdown()`. |
+| `DesktopServer` | struct | Entry point. Owns config; bootstraps the Laravel Rust application (including binding the loopback listener) and starts serving via `start()`. |
+| `ServerHandle` | struct | Owning handle to a running server: the task, shutdown signal, and `LogGuard`. Self-consuming `shutdown()`. Also the source of the dynamic `base_url`/`origin` after start. |
 | `DesktopError` | enum | Startup / I/O / shutdown errors; distinct variants for confirmed vs. unconfirmed termination. |
 | `wait_for_ready` | fn | Polls `GET /up` until ready or timeout. Free function for reuse and testing. |
 
@@ -86,11 +85,11 @@ impl DesktopServer {
 ```
 
 - **Responsibility:** The single entry point. `new` stores the config; `start` performs the full boot sequence:
-  1. `BoundLoopback::bind()` → reserve `127.0.0.1:0`, derive `APP_URL`/`origin`.
+  1. Bind the ephemeral loopback listener `127.0.0.1:0` internally (binding is an implementation detail of `start`, not a caller-facing step), derive `APP_URL`/`origin`.
   2. Build isolated `Env` (with `extra_env` applied, `APP_URL` forced from bound port).
   3. `ApplicationBuilder::try_create()` → `boot().await` → `init_logging()` (retain `LogGuard`; degrade on `AlreadyInstalled`).
   4. `into_router()` → `axum::serve(listener, router).with_graceful_shutdown(...)` spawned on `tauri::async_runtime`.
-  5. Return `ServerHandle` owning task + guard + shutdown sender.
+  5. Return `ServerHandle` owning task + guard + shutdown sender. The dynamic `base_url`/`origin` are available via the returned handle.
 - **Why public:** It is the package's primary entry point. Without it, callers cannot bootstrap a desktop server.
 - **Owner:** The caller creates and owns it until `start()` consumes it.
 - **Lifecycle:** `new` → `start(self)` → `ServerHandle`. `DesktopServer` is consumed by `start()` so boot cannot be half-applied.
@@ -99,26 +98,7 @@ impl DesktopServer {
   - `DesktopError::Io` — bind/listener I/O failure.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
-> **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. This mirrors the POC and keeps the entry point deterministic.
-
-### 4.3 `BoundLoopback`
-
-```rust
-pub struct BoundLoopback { /* private fields */ }
-
-impl BoundLoopback {
-    pub fn bind() -> std::io::Result<Self>;
-    pub fn addr(&self) -> std::net::SocketAddr;
-    pub fn base_url(&self) -> &str;          // "http://127.0.0.1:<port>"
-    pub fn origin(&self) -> &url::Url;
-}
-```
-
-- **Responsibility:** Bind an ephemeral loopback port before Laravel configures, reserving it and deriving `APP_URL`/`origin`. Non-loopback addresses are rejected internally (a `bind_on` variant is tested but not necessarily public).
-- **Why public:** Callers may need the port/URL before booting (e.g. to pass `APP_URL` into Tauri config or tests). Exposing it keeps binding separable from booting, which improves testability.
-- **Owner:** The caller owns it; `DesktopServer::start` consumes one internally, but callers may also bind directly.
-- **Lifecycle:** Created by `bind()`; lives until dropped (dropping closes the listener and releases the port).
-- **Error behavior:** `std::io::Error` — `AddrInUse` if the ephemeral port collides (rare), `InvalidInput` if a non-loopback address is passed to the internal `bind_on`. `bind()` itself (port `0`) is infallible unless the OS is out of ephemeral ports.
+> **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** and the caller owns cleanup: it must explicitly call `server.shutdown()` rather than drop the `ServerHandle` (dropping detaches the server task and drops the `LogGuard` while the task may still run). This mirrors the POC and keeps the entry point deterministic.
 
 ### 4.4 `ServerHandle`
 
@@ -151,7 +131,7 @@ pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> 
 - **Why public:** Readiness is a cross-cutting concern; callers (Tauri `setup`, tests) need it without re-implementing the probe. It is a free function (no state) so it is easy to unit-test and mock.
 - **Owner:** None (stateless). The caller supplies `origin` and `timeout`.
 - **Lifecycle:** One-shot async operation; completes when ready or times out.
-- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not `http://127.0.0.1:<port>`. Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout).
+- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not `http://127.0.0.1:<port>`. Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
 
 ### 4.6 Error types
 
@@ -190,13 +170,22 @@ let config = DesktopConfig {
 };
 
 // 2. Bootstrap and start serving (runs on tauri::async_runtime).
-let server = DesktopServer::new(config).start().await?;
+// Binding the loopback listener is internal to `start()`.
+let server = match DesktopServer::new(config).start().await {
+    Ok(server) => server,
+    Err(error) => return Err(error.into()), // nothing left running; resources cleaned up
+};
 
 // 3. Discover the dynamic endpoint.
 let origin = server.origin(); // http://127.0.0.1:<port>
 
 // 4. Wait for readiness before opening the WebView.
-wait_for_ready(origin, Duration::from_secs(10)).await?;
+// On timeout the server remains running: the caller must shut it down explicitly.
+if let Err(error) = wait_for_ready(origin, Duration::from_secs(10)).await {
+    // Readiness failed: shut down the server rather than dropping the handle.
+    let _ = server.shutdown().await;
+    return Err(error.into());
+}
 
 // 5. (Tauri) open the WebView on `origin`; on exit, shut down:
 server.shutdown().await?; // consumes handle; drops LogGuard on confirmed termination
@@ -229,13 +218,13 @@ tauri::async_runtime::block_on(server.shutdown())?;
 | Ownership and lifetime | `ServerHandle` owns task + `LogGuard` + shutdown sender; `shutdown(self)` consumes it; `Unconfirmed` returns the handle still owned so the caller cannot drop it accidentally. `LogGuard` dropped only after confirmed termination. |
 | Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; package holds `LogGuard`; public API only. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
-| Dynamic endpoint discovery | `BoundLoopback::base_url()`/`origin()` and `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL`. |
+| Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
 | Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env. `extra_env` is audited and cannot override `APP_URL`/`APP_KEY`. |
 | Error handling | `DesktopError` (startup/I/O) vs `ShutdownError` (confirmed vs unconfirmed); `Unconfirmed` forces explicit retention/retry decision. |
 | Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle; process exit as final cutoff. |
 | Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. |
 | Async runtime compatibility | Compatible with Tauri's global multi-thread Tokio runtime; does not require `#[tokio::main]`. |
-| Testability | `BoundLoopback::bind()`, `wait_for_ready()`, and `DesktopError` are independently testable; `DesktopServer::start` can be tested with `install_logging=false` to control process-global subscriber state (as the POC does). |
+| Testability | `wait_for_ready()` and `DesktopError` are independently testable; `DesktopServer::start` can be tested with `install_logging=false` to control process-global subscriber state (as the POC does). |
 
 ---
 
