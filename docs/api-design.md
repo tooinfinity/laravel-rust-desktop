@@ -66,7 +66,7 @@ pub struct DesktopConfig {
 }
 ```
 
-- **Responsibility:** Holds optional configuration supplied by the application. The package fixes everything security-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory drivers, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. `extra_env` lets applications add non-security-critical env; the reserved keys `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, and `QUEUE_CONNECTION` are rejected if present in `extra_env`, so callers cannot override the fixed production configuration through it.
+- **Responsibility:** Holds optional configuration supplied by the application. The package fixes everything security-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory drivers, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. `extra_env` lets applications pass additional variables; any variable other than the reserved keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`) is accepted without validation. **Such variables are caller-responsible:** the package does not classify them as security-critical or not, and an application could unintentionally override security-related framework or application configuration through them. Callers should treat `extra_env` as an escape hatch, not as an inherently safe boundary.
 - **Why public:** Callers must construct it to create a `DesktopServer`. It is the configuration seam.
 - **Owner:** The application constructs it; `DesktopServer` borrows/consumes it at `start()`.
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
@@ -74,7 +74,7 @@ pub struct DesktopConfig {
 
 > **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so v0.1.0 supports only **ephemeral application state** — persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output. If v0.1.0 is used for anything beyond ephemeral state, this limitation must be documented to consumers.
 
-> **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only `extra_env`; overrides of security-relevant values are deliberately not exposed.
+> **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only `extra_env`; overrides of security-relevant values are deliberately not exposed. Any variables passed through `extra_env` remain caller-responsible.
 
 ### 4.2 `DesktopServer`
 
@@ -267,7 +267,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; package holds `LogGuard`; public API only. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
-| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory drivers. `extra_env` is audited and cannot override the reserved keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`). |
+| Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory drivers. `extra_env` accepts additional variables caller-responsibly; the reserved keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`) are rejected. |
 | Error handling | `DesktopError` (startup/I/O) vs `ShutdownError` (confirmed vs unconfirmed); `Unconfirmed` forces explicit retention/retry decision. |
 | Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle; process exit as final cutoff. |
 | Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. |

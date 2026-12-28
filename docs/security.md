@@ -106,7 +106,7 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 | R2 | No authentication on mutating HTTP endpoints | No public Laravel Rust API authenticates local callers; package provides no auth primitive | Unresolved; documented as requirement (§9) |
 | R3 | HTTP payloads unencrypted on loopback | No TLS over loopback; local processes can sniff loopback traffic (requires local privilege) | Accepted; Unix-domain socket (M13) is the future mitigation if framework supports |
 | R4 | Logs/stderr may contain request context | `LogGuard` writes to stderr; local users can read it | Mitigated by M12 (to be implemented) |
-| R5 | Compromised WebView is same-origin to the backend | Once navigated to loopback origin, scripts in the WebView can call the API | Mitigated by M4/M7 (navigation + CSP restrict what can load) |
+| R5 | Compromised WebView is same-origin to the backend | Once navigated to loopback origin, scripts in the WebView can call the API | Accepted residual risk; M4/M7 reduce the likelihood of certain compromise paths (remote navigation, some script injection) but do not contain an already-compromised WebView — application-level authorization (M11) is the relevant control for sensitive operations |
 | R6 | No forced shutdown cutoff below framework level | `shutdown_timeout`/`cut_off()` are private in Laravel Rust 0.6.0 | Accepted; documented gap (architecture §11) |
 
 ---
