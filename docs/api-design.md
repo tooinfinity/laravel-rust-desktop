@@ -219,8 +219,8 @@ let server = match DesktopServer::new(config).start().await {
 let origin = server.origin().clone(); // owned URL: http://127.0.0.1:<port>
 
 // 4. Wait for readiness before opening the WebView.
-// On timeout the server remains running: the caller must shut it down explicitly,
-// and must not discard a ShutdownError::Unconfirmed (which still owns the handle).
+// On timeout the server remains running: call shutdown() for a bounded result.
+// Dropping a live or Unconfirmed handle requests cancellation as a fallback.
 if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
     // Readiness failed: shut down the server rather than dropping the handle.
     match server.shutdown().await {
@@ -231,8 +231,7 @@ if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
         }
         Err(ShutdownError::Unconfirmed { server, .. }) => {
             // The task may still be running. Retry shutdown; if it is still
-            // unconfirmed, retain the handle until process termination (or use
-            // process::exit as the final cutoff) — do not discard the handle.
+            // unconfirmed, dropping that returned handle requests cancellation.
             match server.shutdown().await {
                 Ok(()) => {}
                 Err(ShutdownError::Server(e)) => {
