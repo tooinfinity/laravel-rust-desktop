@@ -87,7 +87,12 @@ pub struct DesktopConfig {
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
 - **Error behavior:** None (infallible struct). Validation of `extra_env` and `database_env` against their allowlists happens inside `start()`; any rejected key surfaces as `DesktopError::Startup` before the application boots.
 
-> **Persistent SQLite storage:** A relative URL such as `sqlite://storage/app.sqlite?mode=rwc` is not a production desktop default: its location depends on the process working directory, which can vary between development, shortcuts, packaged launches, and operating systems. The application must resolve its platform-appropriate, per-user application-data directory, create it with appropriate permissions, and pass an **absolute** SQLite file URL through `database_env`. The package does not choose or create the application's data directory. If the Tauri path resolver is only available after an `AppHandle` exists in the application's chosen startup flow, resolve the directory there and start `DesktopServer` from that setup phase before creating the WebView; otherwise use the application's platform path provider before `start()`. The exact absolute URL encoding must follow the SQLite URL syntax supported by the selected Laravel Rust version and be tested on each target OS. Persistent database bytes do not require a persistent `APP_KEY` unless the application stores encrypted/key-dependent values in them.
+> **Persistent SQLite storage:** A relative URL such as `sqlite://storage/app.sqlite?mode=rwc` is not a production desktop default: its location depends on the process working directory, which can vary between development, shortcuts, packaged launches, and operating systems. The application must resolve its platform-appropriate, per-user application-data directory, create it with appropriate permissions, and pass an **absolute** SQLite file URL through `database_env`. The package does not choose or create the application's data directory. There are two application-owned startup patterns:
+>
+> 1. **Resolve before Tauri setup (pre-start pattern):** use a platform path provider before calling `DesktopServer::start()`. This is the sequence shown in §5: resolve/create the directory, construct `database_env`, start the server, wait for readiness, then build/run Tauri and open the WebView.
+> 2. **Resolve from Tauri setup:** when the application uses Tauri's `AppHandle::path()` resolver, create the Tauri application first. Inside its `setup` callback, resolve/create the directory, construct `DesktopConfig` with the absolute SQLite URL, start the server using `tauri::async_runtime::block_on`, wait for readiness, and only then create the WebView. Retain the returned `ServerHandle` in application-owned state that outlives the setup callback; after the event loop exits, take that handle and shut it down. In this pattern the server does **not** start before Tauri setup.
+>
+> These are alternative application startup flows, not steps to combine. The exact absolute URL encoding must follow the SQLite URL syntax supported by the selected Laravel Rust version and be tested on each target OS. Persistent database bytes do not require a persistent `APP_KEY` unless the application stores encrypted/key-dependent values in them.
 
 > **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so **persistent encryption-dependent state is unsupported across launches** (persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches). Ordinary unencrypted persistent storage may still work when the application configures its database through `database_env` above. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output.
 
@@ -186,20 +191,18 @@ pub enum ShutdownError {
 use laravel_rust_desktop::{DesktopConfig, DesktopServer, ShutdownError, wait_for_ready};
 use std::time::Duration;
 
-// 1. Configure (security-relevant defaults fixed by the package).
+// 1. Pre-start pattern: resolve/create the stable per-user data directory
+// with a platform path provider BEFORE starting Tauri. This example uses
+// that pattern. If using Tauri's AppHandle path resolver instead, use the
+// alternative setup-first sequence described below.
+let absolute_sqlite_url = resolve_and_create_app_data_sqlite_url()?;
 let config = DesktopConfig {
     extra_env: Vec::new(),
-    // Optional reviewed database allowlist; the application must enable the
-    // matching Laravel Rust database feature (e.g. `database-sqlite`).
-    // For SQLite, use an absolute file path under the application's stable
-    // per-user data directory, never a path relative to the process CWD.
-    // Resolve/create that directory before starting DesktopServer, then build
-    // DATABASE_URL using Laravel Rust's supported SQLite URL syntax:
-    // database_env: vec![
-    //     ("DB_CONNECTION".into(), "sqlite".into()),
-    //     ("DATABASE_URL".into(), absolute_sqlite_url),
-    // ],
-    database_env: Vec::new(),
+    // Enable the matching Laravel Rust database feature (e.g. database-sqlite).
+    database_env: vec![
+        ("DB_CONNECTION".into(), "sqlite".into()),
+        ("DATABASE_URL".into(), absolute_sqlite_url),
+    ],
 };
 
 // 2. Bootstrap and start serving (runs on tauri::async_runtime).
@@ -246,6 +249,10 @@ if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
 // WebView on `origin` and shuts the server down after the event loop exits.
 ```
 
+This example demonstrates the **pre-start pattern**: the data directory and `DesktopConfig` are resolved before Tauri is built, and the server is started before the Tauri event loop. It does not demonstrate the `AppHandle::path()` pattern.
+
+For the **Tauri setup pattern**, reverse that ordering: build the Tauri application first; in its `setup` callback, resolve/create the application-data directory with the provided `AppHandle`, build `DesktopConfig`, call `tauri::async_runtime::block_on(DesktopServer::new(config).start())`, and then call `block_on(wait_for_ready(...))` before creating the WebView. Store the resulting `ServerHandle` in application-owned state (for example, an `Arc<Mutex<Option<ServerHandle>>>` shared with the code that runs after `run_return`). After the event loop exits, take the handle and perform the shutdown sequence shown below. Do not attempt to resolve an `AppHandle` path during pre-start configuration.
+
 The following Tauri integration is an **illustrative application-owned sketch**, not a crate-provided helper. The imports, application error conversion, and event-loop details are omitted; the navigation predicate is shown below so its required behavior is explicit. The application must also set `withGlobalTauri: false` and avoid unnecessary capabilities/commands in `tauri.conf.json`. Omitting the navigation/popup guards or Tauri hardening leaves the WebView unprotected (`docs/architecture.md` §3.3 and §9).
 
 Clone the origin before creating the setup closure. This gives the closure owned values and leaves `server` available for shutdown after the event loop exits:
@@ -271,10 +278,13 @@ fn is_allowed_navigation(origin: &url::Url, candidate: &url::Url) -> bool {
         && candidate.password().is_none()
         && candidate.origin() == origin.origin()
 }
+```
 
 The credential checks are required because URL origins do not include userinfo. An origin-only comparison can therefore accept a URL such as `http://user:password@127.0.0.1:12345/`. Test the predicate against: the exact matching origin (allowed); a different port or host (denied); and a matching origin with a username, a password, or both (denied).
 
-// event loop exited → shutdown the backend (blocks safely now)
+After the Tauri event loop exits, shut down the backend while retaining the handle until termination is confirmed:
+
+```rust
 match tauri::async_runtime::block_on(server.shutdown()) {
     Ok(()) => {}
     Err(ShutdownError::Server(e)) => {
