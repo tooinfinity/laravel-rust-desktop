@@ -20,10 +20,11 @@ integration for Laravel Rust applications.
 
 - [`docs/architecture.md`](docs/architecture.md) — proposed production architecture:
   package boundaries, Laravel Rust / Tauri 2 / WebView relationship, boot
-  sequence, dynamic loopback port allocation, `APP_URL`, server startup and
-  readiness, application-owned WebView integration requirements, server task
-  ownership, graceful shutdown, configuration (including reviewed database
-  settings), supported and deferred capabilities. Includes a Mermaid lifecycle
+  sequence, explicit Laravel `APP_BASE_PATH`, dynamic loopback port allocation,
+  `APP_URL`, server startup/readiness, single-start-per-process logging ownership,
+  application-owned WebView integration requirements, server task ownership,
+  graceful shutdown, configuration (including reviewed database settings),
+  supported and deferred capabilities. Includes a Mermaid lifecycle
   diagram.
 - [`docs/security.md`](docs/security.md) — security model and threat boundaries:
   loopback-only binding, dynamic port allocation, application-owned WebView
