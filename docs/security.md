@@ -21,7 +21,8 @@ The core premise: **laravel-rust-desktop serves a Laravel Rust application over 
 3. **Minimal Tauri IPC surface.** `withGlobalTauri: false`; no capability files; no permissions; no custom commands or plugins in v0.1.0. IPC is allowlisted to specific commands only; the default (proven in the POC) is that `__TAURI_INTERNALS__.invoke` calls are denied.
 4. **No transport-layer authentication.** Loopback binding restricts **reachability** to local processes; it does **not** authenticate any caller. There is no TLS, no mTLS, no Unix-domain socket, and no shared secret at the transport layer in v0.1.0.
 5. **Application-owned authentication.** Authentication (if any) on mutating HTTP endpoints is the application's responsibility, implemented at the route/middleware layer. The package provides no auth primitive in v0.1.0.
-6. **Fail closed on startup.** If binding, booting, or `DesktopServer::start()` fails, the package returns an error and cleans up owned resources rather than exposing a partially-started server. Readiness failure (`wait_for_ready` timeout) is a separate concern: the server remains running after a readiness timeout, and the caller owns cleanup. The normal exit path MUST call `ServerHandle::shutdown()` so the caller receives bounded, observable confirmation of termination. Dropping the handle is only a safety fallback: `Drop` requests task cancellation but cannot await or confirm that the task has terminated. The server task owns the `LogGuard`, which remains alive until that task exits. See `docs/api-design.md` §4.2 and §4.4 for the required sequence.
+6. **Fail closed on startup.** If binding, booting, or `DesktopServer::start()` fails, the package returns an error and cleans up owned resources rather than exposing a partially-started server. Readiness failure (`wait_for_ready` timeout) is a separate concern: the server remains running after a readiness timeout, and the caller owns cleanup. The normal exit path MUST call `ServerHandle::shutdown()` so the caller receives bounded, observable confirmation of termination. Dropping the handle is only a safety fallback: `Drop` requests task cancellation but cannot await or confirm that the task has terminated. A package-created `LogGuard` remains with the server task until that task exits. See `docs/api-design.md` §4.2 and §4.4 for the required sequence.
+7. **One server start per process in v0.1.0.** A process-wide one-shot gate rejects a second `DesktopServer::start()` attempt, including after shutdown. Laravel Rust's tracing subscriber is process-global; independent per-server `LogGuard` lifetimes are not supported by this initial design. Separate desktop processes are independent.
 
 ---
 
@@ -214,8 +215,8 @@ The index page sets:
 ### 5.10 Secret handling and environment configuration
 
 - `APP_KEY` is generated fresh per application instance via `Encrypter::generate_key(Cipher::Aes256Cbc)`; never persisted, never read from ambient env.
-- The `Env` is isolated (`replace_env`); ambient `.env` files and host environment variables cannot alter `APP_URL`, `APP_ENV`, `APP_DEBUG`, or security-relevant settings.
-- `extra_env` is validated against an explicit v0.1.0 allowlist (`APP_NAME` only); all other keys — including `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, logging, cache/session/queue, and database keys — are rejected with `DesktopError::Startup`, so `extra_env` cannot override fixed security/lifecycle configuration (M15).
+- The `Env` is isolated (`replace_env`); ambient `.env` files and host environment variables cannot alter `APP_BASE_PATH`, `APP_URL`, `APP_ENV`, `APP_DEBUG`, or security-relevant settings. `APP_BASE_PATH` is derived from the required absolute `DesktopConfig::app_base_path`, canonicalized, and set before `try_create()`; the package must not fall back to the process working directory.
+- `extra_env` is validated against an explicit v0.1.0 allowlist (`APP_NAME` only); all other keys — including `APP_BASE_PATH`, `APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, logging, cache/session/queue, and database keys — are rejected with `DesktopError::Startup`, so `extra_env` cannot override fixed security/lifecycle configuration (M15).
 - `database_env` is validated against a separate reviewed v0.1.0 allowlist of Laravel Rust default-connection keys (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`); any other key is rejected with `DesktopError::Startup`. This is the supported v0.1.0 mechanism for configuring a database connection. Values are passed in memory into the isolated `Env`; they may contain credentials and must never be logged or echoed in error messages (M12, R8).
 - `APP_ENV=production`, `APP_DEBUG=false` are fixed by the package in v0.1.0; overrides are deferred to a future version.
 
@@ -223,9 +224,10 @@ The index page sets:
 
 ### 5.11 Logging and error-message exposure
 
-- `LogGuard` is owned by the server task and remains alive for the task's lifetime. It is released when the task actually exits — whether after normal graceful shutdown, cancellation requested by `ServerHandle::drop()`, task failure, or runtime teardown. A dropped handle does not confirm termination; callers should use explicit `shutdown()` on the normal exit path to obtain a bounded, observable result.
+- A `LogGuard` created by the package is owned by the server task and remains alive for the task's lifetime. It is released when the task actually exits — whether after normal graceful shutdown, cancellation requested by `ServerHandle::drop()`, task failure, or runtime teardown. A dropped handle does not confirm termination; callers should use explicit `shutdown()` on the normal exit path to obtain a bounded, observable result.
+- `AlreadyInstalled` means another component installed the process-global subscriber first. In that case the package receives no guard and cannot manage its lifetime; the component that installed it must retain its own guard until process shutdown.
+- The process-wide single-start gate prevents a second package-managed server from creating a competing logging lifetime in the same process. The gate is not released after shutdown or startup failure once logging initialization has been reached; another start requires a fresh process.
 - Error types (`DesktopError`, `ShutdownError`) return contextual messages but must not include `APP_KEY`, database credentials, route internals, or stack traces.
-- `AlreadyInstalled` (subscriber already present) degrades gracefully to the existing subscriber rather than failing startup — no fatal error that could leak state.
 
 **Requirement:** Audit log output for secret leakage before any production release (M12).
 
