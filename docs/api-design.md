@@ -114,7 +114,7 @@ impl DesktopServer {
   2. Validate `extra_env` and `database_env` against their reviewed allowlists, then build isolated `Env` (allowlisted metadata and database values applied; fixed package values and `APP_URL` from bound port take precedence).
   3. `ApplicationBuilder::try_create()` → `boot().await` → `init_logging()` (retain `LogGuard`; degrade on `AlreadyInstalled`).
   4. `into_router()` → `axum::serve(listener, router).with_graceful_shutdown(...)` spawned on `tauri::async_runtime`.
-  5. Return `ServerHandle` owning task + guard + shutdown sender. The dynamic `base_url`/`origin` are available via the returned handle.
+  5. Move the `LogGuard` into the server task so it remains alive for exactly the task's lifetime; return a `ServerHandle` owning the task `JoinHandle`, shutdown sender, and abort handle. The dynamic `base_url`/`origin` are available via the returned handle.
 - **Why public:** It is the package's primary entry point. Without it, callers cannot bootstrap a desktop server.
 - **Owner:** The caller creates and owns it until `start()` consumes it.
 - **Lifecycle:** `new` → `start(self)` → `ServerHandle`. `DesktopServer` is consumed by `start()` so boot cannot be half-applied.
@@ -124,7 +124,7 @@ impl DesktopServer {
   - `DesktopError::Runtime` — server-task and shutdown failures after the server has started (task panic, forced-cancellation timeout, drain timeout). These are runtime failures, not startup failures.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
-> **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** and the caller owns cleanup: it must explicitly call `server.shutdown()` rather than drop the `ServerHandle` (dropping detaches the server task and drops the `LogGuard` while the task may still run). This mirrors the POC and keeps the entry point deterministic.
+ > **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** until the caller explicitly shuts it down or drops the handle. The caller should use `server.shutdown()` to obtain a bounded, observable graceful-shutdown result. Dropping the handle is a safety fallback: its `Drop` implementation requests task cancellation; it does not wait for termination or report whether cancellation completed. The `LogGuard` is owned by the server task, so dropping the handle cannot prematurely drop logging while that task is still executing. This keeps the entry point deterministic.
 
 ### 4.3 `ServerHandle`
 
@@ -139,13 +139,15 @@ impl ServerHandle {
 }
 ```
 
-- **Responsibility:** Own the running server: the `JoinHandle`, the shutdown `oneshot::Sender`, and the `LogGuard`. `shutdown()` stops accepting, drains in-flight requests (bounded graceful phase), then optionally cancels (bounded forced phase).
+- **Responsibility:** Own the running server's control handles: the task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. The server task owns the `LogGuard`, keeping logging alive until the task actually exits. `shutdown()` stops accepting, drains in-flight requests (bounded graceful phase), then requests forced cancellation if needed.
 - **Why public:** It is the only way to shut down cleanly and the only source of the bound `base_url`/`origin` after start. It must be public so Tauri `setup`/main can hold it across the event loop.
 - **Owner:** Returned by `DesktopServer::start`; consumed by `shutdown(self)`. On unconfirmed termination, `shutdown()` returns the handle **still owned** (inside `ShutdownError::Unconfirmed`) so the caller cannot accidentally drop it.
-- **Lifecycle:** `start()` → `shutdown(self)`. After a confirmed shutdown (Ok or confirmed error), the handle is consumed and the `LogGuard` is dropped. After an unconfirmed shutdown, the caller retains the handle and may retry `shutdown()` or let the process exit.
+- **Lifecycle:** `start()` → `shutdown(self)` for observable bounded shutdown. After confirmed termination (Ok or confirmed error), the task has exited and its `LogGuard` is dropped. After an unconfirmed shutdown, the caller receives the still-owned handle and may retry. If that handle is dropped, `Drop` requests task cancellation; the task retains its own `LogGuard` until it actually exits.
+- **Drop policy (safety fallback):** `ServerHandle` implements `Drop`. If a live handle is dropped without a confirmed `shutdown()`, it requests cancellation through the task's `AbortHandle`. `Drop` cannot await task termination, so it does not promise a bounded completion result. The server task owns the `LogGuard`; therefore the guard is not dropped merely because the public handle is dropped, and remains alive until the task future is actually destroyed. A task stuck in non-yielding work may not observe cancellation until it yields; process termination remains the only hard cutoff. Applications should still call `shutdown()` and inspect its result during normal exit.
+
 - **Error behavior:** `ShutdownError` (see §4.5):
   - `ShutdownError::Server(DesktopError)` — termination confirmed; server reported an error during graceful drain.
-  - `ShutdownError::Unconfirmed { error, server }` — double timeout; the task may still be running; `server` is the still-owned `ServerHandle` (boxed). Dropping it detaches the task and drops the `LogGuard`; process exit is the final cutoff.
+  - `ShutdownError::Unconfirmed { error, server }` — the graceful and forced wait deadlines expired; the task may still be running; `server` is the still-owned `ServerHandle` (boxed). Dropping this handle invokes the same cancellation fallback described below; it does not synchronously guarantee termination.
 
 ### 4.4 `wait_for_ready`
 
@@ -178,7 +180,7 @@ pub enum ShutdownError {
 ```
 
 - **Responsibility:** Distinguish startup errors from shutdown errors, and confirmed termination from unconfirmed termination.
-- **Why public:** Callers must match on `Unconfirmed` to decide whether to retain/retry the handle or call `process::exit`. Swallowing `Unconfirmed` would detach the server task and drop the `LogGuard` — a leak the type system should make hard to miss.
+- **Why public:** Callers must match on `Unconfirmed` to decide whether to retain/retry the handle or allow its `Drop` fallback to request cancellation. The error keeps ownership explicit; the fallback prevents an ordinary drop from silently leaving a normally cancellable server task running.
 - **Owner:** Returned by `DesktopServer::start` (`DesktopError`) and `ServerHandle::shutdown` (`ShutdownError`).
 - **Lifecycle:** Value types; no resources beyond the boxed `ServerHandle` in `Unconfirmed`.
 - **Error behavior:** `DesktopError` implements `std::error::Error` and `From<io::Error>`. `ShutdownError::source()` returns the inner `DesktopError`. `Unconfirmed` carries `Box<ServerHandle>` to make retention explicit.
@@ -191,6 +193,7 @@ pub enum ShutdownError {
 use laravel_rust_desktop::{DesktopConfig, DesktopServer, ShutdownError, wait_for_ready};
 use std::time::Duration;
 
+async fn start_backend() -> Result<(laravel_rust_desktop::ServerHandle, url::Url), Box<dyn std::error::Error>> {
 // 1. Pre-start pattern: resolve/create the stable per-user data directory
 // with a platform path provider BEFORE starting Tauri. This example uses
 // that pattern. If using Tauri's AppHandle path resolver instead, use the
@@ -245,11 +248,17 @@ if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
     return Err(error.into());
 }
 
-// 5. The Tauri integration below shows how the application opens the
-// WebView on `origin` and shuts the server down after the event loop exits.
+Ok((server, origin))
+}
+
+// Call from the synchronous Tauri startup path; Tauri owns this runtime.
+let (server, origin) = tauri::async_runtime::block_on(start_backend())?;
+
+// The Tauri integration below opens the WebView on `origin` and shuts
+// the server down after the event loop exits.
 ```
 
-This example demonstrates the **pre-start pattern**: the data directory and `DesktopConfig` are resolved before Tauri is built, and the server is started before the Tauri event loop. It does not demonstrate the `AppHandle::path()` pattern.
+This example demonstrates the **pre-start pattern**: the data directory and `DesktopConfig` are resolved before Tauri is built, and the server is started on Tauri's runtime before the event loop. The `start_backend()` future is driven with `tauri::async_runtime::block_on`; it does not create a second runtime or require `#[tokio::main]`. It does not demonstrate the `AppHandle::path()` pattern.
 
 For the **Tauri setup pattern**, reverse that ordering: build the Tauri application first; in its `setup` callback, resolve/create the application-data directory with the provided `AppHandle`, build `DesktopConfig`, call `tauri::async_runtime::block_on(DesktopServer::new(config).start())`, and then call `block_on(wait_for_ready(...))` before creating the WebView. Store the resulting `ServerHandle` in application-owned state (for example, an `Arc<Mutex<Option<ServerHandle>>>` shared with the code that runs after `run_return`). After the event loop exits, take the handle and perform the shutdown sequence shown below. Do not attempt to resolve an `AppHandle` path during pre-start configuration.
 
@@ -297,11 +306,10 @@ match tauri::async_runtime::block_on(server.shutdown()) {
                 eprintln!("server shutdown reported: {e}");
             }
             Err(ShutdownError::Unconfirmed { server, .. }) => {
-                // The task may still be running (e.g. stuck in non-yielding
-                // work). process::exit is the final cutoff; it terminates all
-                // tasks without running destructors, so the handle and
-                // LogGuard are retained until process termination.
-                std::mem::forget(server);
+                // Dropping the handle requests cancellation. The task keeps
+                // its LogGuard until it actually exits. A non-yielding task
+                // cannot be synchronously stopped; process exit is the hard cutoff.
+                drop(server);
                 std::process::exit(1);
             }
         }
@@ -315,13 +323,13 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 
 | Criterion | How the API addresses it |
 |-----------|--------------------------|
-| Ownership and lifetime | `ServerHandle` owns task + `LogGuard` + shutdown sender; `shutdown(self)` consumes it; `Unconfirmed` returns the handle still owned so the caller cannot drop it accidentally. `LogGuard` dropped only after confirmed termination. |
+| Ownership and lifetime | `ServerHandle` owns task/shutdown/abort control handles; the server task owns `LogGuard`. `shutdown(self)` provides bounded confirmation; `Unconfirmed` returns the handle still owned. Dropping any live handle requests cancellation, while task-owned logging remains alive until task exit. |
 | Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; package holds `LogGuard`; public API only. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
 | Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory cache/session/queue. `extra_env` is restricted to a reviewed v0.1.0 allowlist (`APP_NAME`); `database_env` is restricted to the reviewed database allowlist (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). Any other key (including all fixed keys) is rejected with `DesktopError::Startup`. |
 | Error handling | `DesktopError::{Io, Startup, Runtime}` covers start/server-task failures; `ShutdownError` distinguishes confirmed `Server` errors from `Unconfirmed` handling; `Unconfirmed` forces explicit retention/retry decision. |
-| Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle; process exit as final cutoff. |
+| Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle. Dropping a live handle requests cancellation but cannot synchronously await it; process exit remains the hard cutoff for a non-yielding task. |
 | Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. The application owns WebView creation and must enforce navigation/popup guards and Tauri hardening; the crate API does not. |
 | Async runtime compatibility | Compatible with Tauri's global multi-thread Tokio runtime; does not require `#[tokio::main]`. |
 | Testability | `wait_for_ready()` and `DesktopError` are independently testable; `DesktopServer::start`'s logging installation is an internal test seam (the POC's `install_logging` flag) and is not exposed through `DesktopConfig`. |
