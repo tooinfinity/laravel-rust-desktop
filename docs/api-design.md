@@ -51,7 +51,7 @@ The API does **not** provide:
 |------|------|----------------|
 | `DesktopConfig` | struct | Configuration passed to `DesktopServer::new`. Package fixes loopback-only binding, production defaults, and in-memory cache/session/queue. The only inputs are two reviewed allowlists: non-security metadata (`extra_env`: `APP_NAME`) and application-owned database connection settings (`database_env`: `DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). |
 | `DesktopServer` | struct | Entry point. Owns config; bootstraps the Laravel Rust application (including binding the loopback listener) and starts serving via `start()`. |
-| `ServerHandle` | struct | Owning handle to a running server: the task, shutdown signal, and `LogGuard`. Self-consuming `shutdown()`. Also the source of the dynamic `base_url`/`origin` after start. |
+| `ServerHandle` | struct | Owning handle to a running server: the task `JoinHandle`, shutdown sender, and abort handle. The server task owns the `LogGuard`. Self-consuming `shutdown()` provides bounded graceful shutdown; dropping the handle requests cancellation. Also the source of the dynamic `base_url`/`origin` after start. |
 | `DesktopError` | enum | Startup, I/O, and runtime errors from `DesktopServer::start()` and the server task (`Io`, `Startup`, `Runtime`). Shutdown results are reported separately via `ShutdownError`. |
 | `ShutdownError` | enum | Shutdown outcome: confirmed `Server(DesktopError)` or `Unconfirmed { error, server }` carrying the still-owned handle. |
 | `wait_for_ready` | fn | Polls `GET /up` until ready or timeout. Free function for reuse and testing. |
@@ -124,7 +124,7 @@ impl DesktopServer {
   - `DesktopError::Runtime` — server-task and shutdown failures after the server has started (task panic, forced-cancellation timeout, drain timeout). These are runtime failures, not startup failures.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
- > **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** until the caller explicitly shuts it down or drops the handle. The caller should use `server.shutdown()` to obtain a bounded, observable graceful-shutdown result. Dropping the handle is a safety fallback: its `Drop` implementation requests task cancellation; it does not wait for termination or report whether cancellation completed. The `LogGuard` is owned by the server task, so dropping the handle cannot prematurely drop logging while that task is still executing. This keeps the entry point deterministic.
+> **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** until the caller explicitly shuts it down or drops the handle. The caller should use `server.shutdown()` to obtain a bounded, observable graceful-shutdown result. Dropping the handle is a safety fallback: its `Drop` implementation requests task cancellation; it does not wait for termination or report whether cancellation completed. The `LogGuard` is owned by the server task, so dropping the handle cannot prematurely drop logging while that task is still executing. This keeps the entry point deterministic.
 
 ### 4.3 `ServerHandle`
 
@@ -252,10 +252,16 @@ Ok((server, origin))
 }
 
 // Call from the synchronous Tauri startup path; Tauri owns this runtime.
-let (server, origin) = tauri::async_runtime::block_on(start_backend())?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (server, origin) = tauri::async_runtime::block_on(start_backend())?;
 
-// The Tauri integration below opens the WebView on `origin` and shuts
-// the server down after the event loop exits.
+    // Build and run Tauri here, keeping `server` alive for the full event loop.
+    // The application-owned integration below illustrates the WebView guards
+    // and the bounded shutdown that runs after the event loop exits.
+    let _ = origin;
+    let _ = server;
+    Ok(())
+}
 ```
 
 This example demonstrates the **pre-start pattern**: the data directory and `DesktopConfig` are resolved before Tauri is built, and the server is started on Tauri's runtime before the event loop. The `start_backend()` future is driven with `tauri::async_runtime::block_on`; it does not create a second runtime or require `#[tokio::main]`. It does not demonstrate the `AppHandle::path()` pattern.
@@ -324,7 +330,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Criterion | How the API addresses it |
 |-----------|--------------------------|
 | Ownership and lifetime | `ServerHandle` owns task/shutdown/abort control handles; the server task owns `LogGuard`. `shutdown(self)` provides bounded confirmation; `Unconfirmed` returns the handle still owned. Dropping any live handle requests cancellation, while task-owned logging remains alive until task exit. |
-| Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; package holds `LogGuard`; public API only. |
+| Laravel app construction + boot | `DesktopServer::start` sequences `try_create()` → `boot()` → `init_logging()` → `into_router()`; the server task owns `LogGuard`; public API only. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
 | Configuration | `DesktopConfig` is the only input; package fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory cache/session/queue. `extra_env` is restricted to a reviewed v0.1.0 allowlist (`APP_NAME`); `database_env` is restricted to the reviewed database allowlist (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). Any other key (including all fixed keys) is rejected with `DesktopError::Startup`. |
