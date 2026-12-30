@@ -59,7 +59,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Construct and boot the Laravel Rust application | `laravel-rust-desktop` calls `laravel-rust` | `try_create()` → `boot()` → `init_logging()` → `into_router()`. |
 | Serve the Axum router on Tauri's Tokio runtime | `laravel-rust-desktop` | Approach A: `axum::serve` + `with_graceful_shutdown`; no second runtime. |
 | Readiness detection via `GET /up` | `laravel-rust-desktop` | Polls loopback until 200 or timeout. |
-| Own the server task and `LogGuard` for process lifetime | `laravel-rust-desktop` | `ServerHandle` consumes itself on shutdown; guard dropped only after confirmed termination. |
+| Own the server task and keep `LogGuard` alive for its lifetime | `laravel-rust-desktop` | The task owns `LogGuard`; `ServerHandle` owns join/shutdown/abort controls. Explicit shutdown confirms termination; dropping a live handle requests cancellation. |
 | Graceful shutdown trigger and cleanup | `laravel-rust-desktop` (called by application on Tauri exit) | Application calls `block_on(server.shutdown())` after `app.run_return()` returns; package performs bounded shutdown. |
 | Validate and apply allowlisted application configuration | `laravel-rust-desktop` | Rejects non-allowlisted keys; keeps package security/lifecycle settings fixed; supports reviewed database settings through `database_env`. |
 | Error types for startup and shutdown | `laravel-rust-desktop` | `DesktopError::{Io, Startup, Runtime}`, `ShutdownError::{Server, Unconfirmed}`, unconfirmed-handle retention. |
@@ -146,7 +146,7 @@ Use this pattern when the application can resolve its platform-appropriate per-u
 2. **Construct configuration.** Create `DesktopConfig` with application metadata and the resolved database URL. The package validates `extra_env` (`APP_NAME` only) and `database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed allowlists. Any other key returns `DesktopError::Startup` before boot.
 3. **Start and boot the backend.** Call `DesktopServer::new(config).start()`. Internally, the package binds `127.0.0.1:0`, derives `APP_URL`/origin, builds an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted settings. It then calls `ApplicationBuilder::try_create()` and `application.boot().await`. Fixed package values and `APP_URL` cannot be overridden. Database settings may contain credentials and must never be logged (M12).
 4. **Initialize logging.** The package calls `application.init_logging()`. The returned `LogGuard` is held for the entire backend lifetime. If a subscriber is already installed (`AlreadyInstalled`), logging degrades gracefully to the existing subscriber rather than failing startup.
-5. **Build and serve the router.** `application.into_router()` produces the `axum::Router` (including kernel layers: tracing, `RequestId`, health fast-path, body-limit disabling). The listener is adapted to `tokio::net::TcpListener`, then `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)` is spawned on `tauri::async_runtime`. The server task and `LogGuard` are owned by `ServerHandle`.
+5. **Build and serve the router.** `application.into_router()` produces the `axum::Router` (including kernel layers: tracing, `RequestId`, health fast-path, body-limit disabling). The listener is adapted to `tokio::net::TcpListener`; move the `LogGuard` into the future that runs `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)` on `tauri::async_runtime`. The task owns the guard for its full lifetime. `ServerHandle` owns the task `JoinHandle`, shutdown sender, and abort handle.
 6. **Wait for readiness.** Poll `GET <origin>/up` over raw TCP until status 200 or timeout. On timeout the server remains running; the caller must explicitly shut it down and retain any `ShutdownError::Unconfirmed` handle.
 7. **Create Tauri and the WebView.** Build/run the Tauri application. In Tauri `setup`, create a WebView window with `WebviewUrl::External(origin)`, restrict `on_navigation` to the exact origin, and deny new windows. These are application-owned mandatory controls (§3.3, §9).
 
@@ -213,9 +213,9 @@ The POC demonstrates these controls application-side; they are not capabilities 
 ## 10. Server task ownership and runtime responsibilities
 
 - **Single runtime:** no `#[tokio::main]`. Startup and final shutdown use `tauri::async_runtime::block_on`; the server task uses `tauri::async_runtime::spawn`. Tauri owns the global multi-thread Tokio runtime. The package does **not** create a second Tokio runtime.
-- **Ownership:** `ServerHandle` owns the server `JoinHandle`, the shutdown `oneshot::Sender`, and the `LogGuard`. `shutdown(self)` consumes the handle so a caller cannot accidentally drop it after an unconfirmed attempt.
+- **Ownership:** `ServerHandle` owns the server task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. The server task owns the `LogGuard`; it cannot be dropped merely because the public handle is dropped. `shutdown(self)` provides observable bounded graceful shutdown.
 - **Tauri owns exit:** `app.run_return()` runs the event loop. On window close, `app_handle.exit`, or error, the event loop exits and the package calls `block_on(server.shutdown())`. Blocking here is safe because the event loop has already exited.
-- **Exit coordination:** On error paths, `std::process::exit` is used as the final cutoff (it does not run destructors, so an unconfirmed `ServerHandle` is retained via `std::mem::forget` to avoid detaching the task or dropping the `LogGuard` while the task may run).
+- **Drop policy:** `ServerHandle` implements `Drop`. If the caller drops a live handle without first confirming shutdown, `Drop` requests task cancellation through its `AbortHandle`. `Drop` cannot await task termination or report success. The task owns `LogGuard`, so the guard remains alive until the task future is actually destroyed. A non-yielding task may not observe cancellation until it yields; process termination is the only hard cutoff. Normal application exit must still call and inspect `shutdown()`.
 
 ---
 
@@ -232,10 +232,10 @@ The POC demonstrates these controls application-side; they are not capabilities 
 
 | Outcome | Handle consumed? | LogGuard dropped? | Caller action |
 |---------|------------------|-------------------|---------------|
-| Clean drain within deadline | Yes | Yes | None. |
-| Server error within deadline | Yes | Yes | Handle/report `DesktopError::Runtime` via `ShutdownError::Server`. |
-| Timeout, task aborts and terminates | Yes | Yes | Report `ShutdownError::Server(DesktopError::Runtime(...))` with a shutdown-timeout message; retry optional. |
-| Double timeout (task stuck, non-yielding) | **No** — returned as `Unconfirmed` | **No** — retained | Retain handle, retry shutdown, or `process::exit` as final cutoff (`ShutdownError::Unconfirmed`). |
+| Clean drain within deadline | Yes | Yes, when the task exits | None. |
+| Server error within deadline | Yes | Yes, when the task exits | Handle/report `DesktopError::Runtime` via `ShutdownError::Server`. |
+| Timeout, task aborts and terminates | Yes | Yes, when the task exits | Report `ShutdownError::Server(DesktopError::Runtime(...))` with a shutdown-timeout message; retry optional. |
+| Double timeout (task stuck, non-yielding) | **No** — returned as `Unconfirmed` | **No** — task still owns it | Retry shutdown. If the returned handle is dropped, `Drop` requests cancellation again; a non-yielding task may remain until it yields or the process exits. |
 
 ### 11.3 What graceful shutdown does NOT do (documented gaps)
 
@@ -249,7 +249,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 ### 11.4 Failure handling
 
 - Startup failure (`try_create`, `boot`, `init_logging`, environment validation) returns `DesktopError::Startup`; listener binding/I/O failures return `DesktopError::Io`; any owned resources are cleaned up before returning. No `ServerHandle` is returned and nothing is left running.
-- **Readiness timeout leaves the server running.** The caller owns cleanup: it must explicitly call `ServerHandle::shutdown()` rather than drop the handle (dropping detaches the server task and drops the `LogGuard` while the task may still run). Required sequence after `wait_for_ready` returns an error:
+- **Readiness timeout leaves the server running.** The caller should explicitly call `ServerHandle::shutdown()` to obtain a bounded, observable result. Dropping the handle is a safety fallback: its `Drop` implementation requests cancellation, while the task retains its own `LogGuard` until it exits. Required sequence after `wait_for_ready` returns an error:
   ```rust
   match server.shutdown().await {
       Ok(()) => {}
@@ -259,15 +259,15 @@ These are deferred capabilities (§13). The package must not claim it performs t
       }
       Err(ShutdownError::Unconfirmed { server, .. }) => {
           // The task may still be running. Retry shutdown; if it is still
-          // unconfirmed, retain the handle until process termination (or use
-          // process::exit as the final cutoff) — do not discard the handle.
+          // unconfirmed, dropping the returned handle requests cancellation.
+          // The task retains its LogGuard until it actually exits.
           match server.shutdown().await {
               Ok(()) => {}
               Err(ShutdownError::Server(e)) => {
                   let _ = e;
               }
               Err(ShutdownError::Unconfirmed { server, .. }) => {
-                  std::mem::forget(server);
+                  drop(server);
                   std::process::exit(1);
               }
           }
@@ -275,7 +275,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
   }
   return Err(error.into());
   ```
-- Shutdown that cannot confirm termination returns `ShutdownError::Unconfirmed` with the still-owned `ServerHandle`; dropping that handle would detach the task and drop the `LogGuard`. Process exit is the only remaining cutoff.
+- Shutdown that cannot confirm termination returns `ShutdownError::Unconfirmed` with the still-owned `ServerHandle`. Dropping that handle requests cancellation; it does not synchronously confirm task termination. Because the task owns `LogGuard`, logging remains installed until the task actually exits. Process exit is the hard cutoff for a task that never yields.
 
 ---
 
@@ -342,7 +342,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 ┌──────────────────────────────────────────────────────────────┐
 │  laravel-rust-desktop (integration layer)                    │
 │  ├─ DesktopServer   : bind 127.0.0.1:0 internally, configure, boot, start serving │
-│  ├─ ServerHandle    : own task + LogGuard, bounded shutdown                        │
+│  ├─ ServerHandle    : own task control handles; task owns LogGuard, bounded shutdown │
 │  ├─ wait_for_ready  : GET /up polling                                             │
 │  └─ DesktopError    : Io / Startup; ShutdownError: Server / Unconfirmed   │
 └──────────────┬────────────────────────────────────────────────┘
@@ -395,7 +395,7 @@ sequenceDiagram
     else timeout
         PKG->>PKG: 16b. Phase 2: task.abort() + await (bounded)
         alt still stuck
-            PKG-->>PKG: 16c. Unconfirmed: return ServerHandle; caller retains or process::exit
+            PKG-->>PKG: 16c. Unconfirmed: return ServerHandle; dropping it requests cancellation
         else abort terminates
             PKG->>PKG: 16d. Drop LogGuard; report shutdown timeout (ShutdownError::Server)
         end
