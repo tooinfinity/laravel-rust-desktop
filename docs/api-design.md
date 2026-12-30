@@ -87,6 +87,8 @@ pub struct DesktopConfig {
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
 - **Error behavior:** None (infallible struct). Validation of `extra_env` and `database_env` against their allowlists happens inside `start()`; any rejected key surfaces as `DesktopError::Startup` before the application boots.
 
+> **Persistent SQLite storage:** A relative URL such as `sqlite://storage/app.sqlite?mode=rwc` is not a production desktop default: its location depends on the process working directory, which can vary between development, shortcuts, packaged launches, and operating systems. The application must resolve its platform-appropriate, per-user application-data directory, create it with appropriate permissions, and pass an **absolute** SQLite file URL through `database_env`. The package does not choose or create the application's data directory. If the Tauri path resolver is only available after an `AppHandle` exists in the application's chosen startup flow, resolve the directory there and start `DesktopServer` from that setup phase before creating the WebView; otherwise use the application's platform path provider before `start()`. The exact absolute URL encoding must follow the SQLite URL syntax supported by the selected Laravel Rust version and be tested on each target OS. Persistent database bytes do not require a persistent `APP_KEY` unless the application stores encrypted/key-dependent values in them.
+
 > **Key lifecycle (v0.1.0 limitation):** `APP_KEY` is generated fresh for every application instance and is never persisted. A freshly generated key cannot decrypt data encrypted under a previous instance's key, so **persistent encryption-dependent state is unsupported across launches** (persistent encrypted values, encrypted model attributes, or any key-dependent data are unusable across launches). Ordinary unencrypted persistent storage may still work when the application configures its database through `database_env` above. A persisted application key with explicit first-run generation and secure storage is deferred to a future version; it must be kept out of logs and ordinary configuration output.
 
 > **Open question (deferred):** Should `DesktopConfig` expose `app_env`, `log_level`, or an `auth_required` flag? v0.1.0 keeps it minimal with only the reviewed allowlists (`extra_env`: `APP_NAME`; `database_env`: database connection settings); overrides of security-relevant values are deliberately not exposed. Extending the allowlists or adding explicit override fields is deferred to a future version with security review.
@@ -188,10 +190,14 @@ use std::time::Duration;
 let config = DesktopConfig {
     extra_env: Vec::new(),
     // Optional reviewed database allowlist; the application must enable the
-    // matching Laravel Rust database feature (e.g. `database-sqlite`):
+    // matching Laravel Rust database feature (e.g. `database-sqlite`).
+    // For SQLite, use an absolute file path under the application's stable
+    // per-user data directory, never a path relative to the process CWD.
+    // Resolve/create that directory before starting DesktopServer, then build
+    // DATABASE_URL using Laravel Rust's supported SQLite URL syntax:
     // database_env: vec![
     //     ("DB_CONNECTION".into(), "sqlite".into()),
-    //     ("DATABASE_URL".into(), "sqlite://storage/app.sqlite?mode=rwc".into()),
+    //     ("DATABASE_URL".into(), absolute_sqlite_url),
     // ],
     database_env: Vec::new(),
 };
@@ -261,8 +267,12 @@ tauri::Builder::default()
 
 // Application-owned predicate: allow navigation only to the backend's origin.
 fn is_allowed_navigation(origin: &url::Url, candidate: &url::Url) -> bool {
-    candidate.origin() == origin.origin()
+    candidate.username().is_empty()
+        && candidate.password().is_none()
+        && candidate.origin() == origin.origin()
 }
+
+The credential checks are required because URL origins do not include userinfo. An origin-only comparison can therefore accept a URL such as `http://user:password@127.0.0.1:12345/`. Test the predicate against: the exact matching origin (allowed); a different port or host (denied); and a matching origin with a username, a password, or both (denied).
 
 // event loop exited → shutdown the backend (blocks safely now)
 match tauri::async_runtime::block_on(server.shutdown()) {
