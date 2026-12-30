@@ -140,6 +140,8 @@ The package performs these steps **before** Tauri owns the event loop, using `ta
 
 1. **Bind loopback.** `BoundLoopback::bind()` binds `StdTcpListener` on `127.0.0.1:0`, sets it non-blocking, reads the assigned port, and builds `base_url` (`http://127.0.0.1:<port>`) and `origin` (`Url`). Binding before Laravel configures reserves the port and lets `APP_URL` contain the real dynamic port.
 2. **Configure environment.** Validate `DesktopConfig::extra_env` (`APP_NAME` only) and `DesktopConfig::database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed allowlists; any other key returns `DesktopError::Startup` before boot. Then build an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, `APP_URL=<base_url>`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted metadata/database settings. Fixed package values and `APP_URL` cannot be overridden. `DB_*`/`DATABASE_URL` settings may hold credentials and must never be logged (M12).
+
+**Persistent SQLite path:** The application, not the package, selects the database location. A desktop application must resolve a stable per-user application-data directory, create it with appropriate permissions, and supply an absolute SQLite file URL in `database_env`. Never use a relative path such as `storage/app.sqlite` as the production default: the process working directory is not a stable storage contract for packaged desktop launches. If the Tauri path resolver is only available after an `AppHandle` is created, the application can resolve the directory and start `DesktopServer` during its Tauri setup phase (before creating the WebView); otherwise it can use a platform path provider before calling `start()`. The chosen absolute URL format must be validated against the Laravel Rust SQLite URL parser on every supported OS. The package does not create, migrate, back up, or choose the location of the database file.
 3. **Construct application.** `ApplicationBuilder::try_create()` → `Application`.
 4. **Boot.** `application.boot().await`.
 5. **Initialize logging.** `application.init_logging()` returns a `LogGuard`; the package holds it for the entire backend lifetime. If a subscriber is already installed (`AlreadyInstalled`), logging degrades gracefully to the existing subscriber rather than failing startup.
@@ -309,7 +311,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - Concrete authentication mechanism and CSRF helpers for local API endpoints.
 - WebView creation / Tauri integration helper API (application-owned in v0.1.0).
 - Named/custom database connection inputs beyond Laravel Rust's environment-configured default connection.
-- End-to-end SQLite migration/persistence tooling, validation, and packaging.
+- End-to-end SQLite migration/persistence tooling, validation, and packaging. Applications must still resolve a stable per-user application-data directory, create it, and pass an absolute SQLite file URL; relative CWD-based database paths are not a production desktop configuration.
 - Persisted `APP_KEY` / cross-launch encrypted application state — v0.1.0 generates a fresh key per instance, so encryption-dependent data does not survive a restart (ordinary unencrypted persistent storage can be configured through `database_env`).
 - Mobile, WebView2/WKWebView verification, packaging/updater, tray, notifications.
 - Unix-domain socket binding.
