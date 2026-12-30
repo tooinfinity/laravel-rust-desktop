@@ -113,7 +113,7 @@ The package's public API (`DesktopConfig`, `DesktopServer`, `ServerHandle`, `wai
 │  │  ┌─────────────┐  ┌─────────────────────────────┐ │      │
 │  │  │ ServerHandle│  │  BoundLoopback (127.0.0.1:0)│ │      │
 │  │  │ - task      │  │  - reserves port, derives   │ │      │
-│  │  │ - log guard │  │    APP_URL + origin         │ │      │
+│  │  │ - task/log  │  │    APP_BASE_PATH + APP_URL   │ │      │
 │  │  └──────┬──────┘  └─────────────────────────────┘ │      │
 │  │         │                                         │      │
 │  │         │ serves Axum router                      │      │
@@ -146,7 +146,7 @@ Use this pattern when the application can resolve its platform-appropriate per-u
 1. **Resolve the Laravel runtime root (application-owned).** Resolve or prepare an absolute application root containing `public/`, `resources/`, and `storage/`; ensure `storage/` is writable. A packaged Tauri resource directory may be read-only, so the application must provision a writable runtime tree when necessary. Pass this path as `DesktopConfig::app_base_path`; the package does not copy or provision assets.
 2. **Resolve persistent storage (application-owned).** Resolve and create the stable per-user application-data directory with appropriate permissions. If using SQLite, construct an absolute SQLite file URL under that directory and place it in `DesktopConfig::database_env`. Never use a relative path such as `storage/app.sqlite` as a production desktop default; the process working directory is not stable across launch methods or platforms.
 3. **Construct configuration.** Create `DesktopConfig` with `app_base_path`, application metadata, and the resolved database URL. The package validates `app_base_path`, `extra_env` (`APP_NAME` only), and `database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed constraints. Any invalid path or key returns `DesktopError::Startup` before Laravel boots.
-4. **Start and boot the backend.** Call `DesktopServer::new(config).start()`. the package binds `127.0.0.1:0`, derives `APP_URL`/origin, validates/canonicalizes `app_base_path`, sets `APP_BASE_PATH` to that absolute path, and builds an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted settings. It then calls `ApplicationBuilder::try_create()` and `application.boot().await`. Fixed package values, `APP_BASE_PATH`, and `APP_URL` cannot be overridden. Database settings may contain credentials and must never be logged (M12).
+4. **Start and boot the backend.** Call `DesktopServer::new(config).start()`. The package binds `127.0.0.1:0`, derives `APP_URL`/origin, validates/canonicalizes `app_base_path`, sets `APP_BASE_PATH` to that absolute path, and builds an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted settings. It then calls `ApplicationBuilder::try_create()` and `application.boot().await`. Fixed package values, `APP_BASE_PATH`, and `APP_URL` cannot be overridden. Database settings may contain credentials and must never be logged (M12).
 5. **Initialize logging.** Immediately before `application.init_logging()`, the package acquires the process-wide one-shot start gate. If another start has already reached this point, startup returns `DesktopError::Startup` before logging initialization or spawning a server. The gate is never released, including after shutdown. If `init_logging()` returns a `LogGuard`, that guard is moved into the server task. If `AlreadyInstalled` is returned, the application/component that installed the existing process-global subscriber must retain its own guard for the process lifetime; the package cannot own that guard.
 6. **Build and serve the router.** `application.into_router()` produces the `axum::Router` (including kernel layers: tracing, `RequestId`, health fast-path, body-limit disabling). The listener is adapted to `tokio::net::TcpListener`; move any package-created `LogGuard` into the future that runs `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)` on `tauri::async_runtime`. The task owns the guard for its full lifetime. `ServerHandle` owns the task `JoinHandle`, shutdown sender, and abort handle.
 7. **Wait for readiness.** Poll `GET <origin>/up` over raw TCP until status 200 or timeout. On timeout the server remains running; the caller must explicitly shut it down and retain any `ShutdownError::Unconfirmed` handle.
@@ -383,7 +383,7 @@ sequenceDiagram
     PKG->>PKG: 2. Validate app_base_path + allowlists; set APP_BASE_PATH; APP_URL=http://127.0.0.1:<port>
     PKG->>LR: 3. ApplicationBuilder::try_create()
     PKG->>LR: 4. application.boot()
-    PKG->>LR: 5. application.init_logging() -> LogGuard (retained)
+    PKG->>LR: 5. process-wide start gate; init_logging() -> optional LogGuard
     PKG->>LR: 6. application.into_router() -> Axum Router
     PKG->>TAU: 7. spawn axum::serve(listener, router).with_graceful_shutdown()
     PKG->>PKG: 8. wait_for_ready() polls GET /up until 200
