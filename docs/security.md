@@ -226,7 +226,7 @@ The index page sets:
 
 - A `LogGuard` created by the package is owned by the server task and remains alive for the task's lifetime. It is released when the task actually exits — whether after normal graceful shutdown, cancellation requested by `ServerHandle::drop()`, task failure, or runtime teardown. A dropped handle does not confirm termination; callers should use explicit `shutdown()` on the normal exit path to obtain a bounded, observable result.
 - `AlreadyInstalled` means another component installed the process-global subscriber first. In that case the package receives no guard and cannot manage its lifetime; the component that installed it must retain its own guard until process shutdown.
-- The process-wide single-start gate prevents a second package-managed server from creating a competing logging lifetime in the same process. The gate is not released after shutdown or startup failure once logging initialization has been reached; another start requires a fresh process.
+- The process-wide single-start gate prevents a second package-managed server from creating a competing logging lifetime in the same process. The gate is acquired after configuration validation and before listener binding or Laravel boot, and is never released after acquisition, including after startup failure or shutdown; another start requires a fresh process.
 - Error types (`DesktopError`, `ShutdownError`) return contextual messages but must not include `APP_KEY`, database credentials, route internals, or stack traces.
 
 **Requirement:** Audit log output for secret leakage before any production release (M12).
