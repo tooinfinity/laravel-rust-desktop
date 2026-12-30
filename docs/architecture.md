@@ -136,22 +136,34 @@ The package's public API (`DesktopConfig`, `DesktopServer`, `ServerHandle`, `wai
 
 ## 5. Application construction and boot sequence
 
-The package performs these steps **before** Tauri owns the event loop, using `tauri::async_runtime::block_on` for async work:
+The package lifecycle is the same in both supported application startup patterns: bind the loopback listener, construct and boot Laravel Rust, initialize logging, build the router, spawn the server, and wait for readiness before loading the WebView. What differs is **when the application resolves its data directory and constructs `DesktopConfig` relative to Tauri setup**.
 
-1. **Bind loopback.** `BoundLoopback::bind()` binds `StdTcpListener` on `127.0.0.1:0`, sets it non-blocking, reads the assigned port, and builds `base_url` (`http://127.0.0.1:<port>`) and `origin` (`Url`). Binding before Laravel configures reserves the port and lets `APP_URL` contain the real dynamic port.
-2. **Configure environment.** Validate `DesktopConfig::extra_env` (`APP_NAME` only) and `DesktopConfig::database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed allowlists; any other key returns `DesktopError::Startup` before boot. Then build an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, `APP_URL=<base_url>`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted metadata/database settings. Fixed package values and `APP_URL` cannot be overridden. `DB_*`/`DATABASE_URL` settings may hold credentials and must never be logged (M12).
+### 5.1 Pre-start path resolution (default documented sequence)
 
-**Persistent SQLite path:** The application, not the package, selects the database location. A desktop application must resolve a stable per-user application-data directory, create it with appropriate permissions, and supply an absolute SQLite file URL in `database_env`. Never use a relative path such as `storage/app.sqlite` as the production default: the process working directory is not a stable storage contract for packaged desktop launches. If the Tauri path resolver is only available after an `AppHandle` is created, the application can resolve the directory and start `DesktopServer` during its Tauri setup phase (before creating the WebView); otherwise it can use a platform path provider before calling `start()`. The chosen absolute URL format must be validated against the Laravel Rust SQLite URL parser on every supported OS. The package does not create, migrate, back up, or choose the location of the database file.
-3. **Construct application.** `ApplicationBuilder::try_create()` → `Application`.
-4. **Boot.** `application.boot().await`.
-5. **Initialize logging.** `application.init_logging()` returns a `LogGuard`; the package holds it for the entire backend lifetime. If a subscriber is already installed (`AlreadyInstalled`), logging degrades gracefully to the existing subscriber rather than failing startup.
-6. **Build router.** `application.into_router()` → `axum::Router` (includes kernel layers: tracing, `RequestId`, health fast-path, body-limit disabling).
-7. **Adapt listener.** Convert the `StdTcpListener` to `tokio::net::TcpListener` via `TcpListener::from_std`.
-8. **Spawn server.** On `tauri::async_runtime`, spawn `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)`. The server task and `LogGuard` are owned by `ServerHandle`.
-9. **Readiness.** Poll `GET <origin>/up` over raw TCP until status 200 or timeout. Only then proceed to open the WebView.
-10. **Application integration (not package-enforced).** The application's Tauri `setup` creates a WebView window with `WebviewUrl::External(origin)`, installs `on_navigation` restricted to the exact origin, and installs `on_new_window` deny. The package does not create the WebView and cannot enforce this step; it is a mandatory requirement (§3.3, §9).
+Use this pattern when the application can resolve its platform-appropriate per-user application-data directory before creating the Tauri application (for example, through a platform path provider):
 
-The POC proves steps 1–4 and 6–10 (steps 9–10 are application-side integration in the POC). Step 5 (`init_logging` + guard retention) is proven in POC tests; the degraded `AlreadyInstalled` path is documented but not production-hardened.
+1. **Resolve persistent storage (application-owned).** Resolve and create the stable per-user application-data directory with appropriate permissions. If using SQLite, construct an absolute SQLite file URL under that directory and place it in `DesktopConfig::database_env`. Never use a relative path such as `storage/app.sqlite` as a production desktop default; the process working directory is not stable across launch methods or platforms.
+2. **Construct configuration.** Validate `DesktopConfig::extra_env` (`APP_NAME` only) and `DesktopConfig::database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed allowlists. Any other key returns `DesktopError::Startup` before boot. The package builds an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, `APP_URL=<base_url>`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted metadata/database settings. Fixed package values and `APP_URL` cannot be overridden. Database settings may contain credentials and must never be logged (M12).
+3. **Start the backend.** `DesktopServer::new(config).start()` binds `127.0.0.1:0` internally, derives `APP_URL`/origin, constructs the application with `ApplicationBuilder::try_create()`, and returns the running `ServerHandle` after serving has started.
+4. **Boot and initialize Laravel Rust.** The package calls `application.boot().await`, then `application.init_logging()`. The returned `LogGuard` is held for the entire backend lifetime. If a subscriber is already installed (`AlreadyInstalled`), logging degrades gracefully to the existing subscriber rather than failing startup.
+5. **Build and serve the router.** `application.into_router()` produces the `axum::Router` (including kernel layers: tracing, `RequestId`, health fast-path, body-limit disabling). The listener is adapted to `tokio::net::TcpListener`, then `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)` is spawned on `tauri::async_runtime`. The server task and `LogGuard` are owned by `ServerHandle`.
+6. **Wait for readiness.** Poll `GET <origin>/up` over raw TCP until status 200 or timeout. On timeout the server remains running; the caller must explicitly shut it down and retain any `ShutdownError::Unconfirmed` handle.
+7. **Create Tauri and the WebView.** Build/run the Tauri application. In Tauri `setup`, create a WebView window with `WebviewUrl::External(origin)`, restrict `on_navigation` to the exact origin, and deny new windows. These are application-owned mandatory controls (§3.3, §9).
+
+### 5.2 Tauri setup path resolution (when using `AppHandle::path()`)
+
+Some applications choose to resolve the application-data directory through Tauri's `AppHandle::path()` API. Since an `AppHandle` is only available after Tauri setup begins, those applications **must not** follow the pre-start ordering above. Their sequence is:
+
+1. Build the Tauri application first, with a setup callback that owns the startup operation.
+2. Inside `setup`, use the supplied `AppHandle` path resolver to obtain the per-user application-data directory; create it with appropriate permissions.
+3. Construct `DesktopConfig` there. For SQLite, supply an absolute file URL under that directory through `database_env`. Validate the URL syntax against the selected Laravel Rust SQLite parser on every supported OS.
+4. Use `tauri::async_runtime::block_on` inside setup to call `DesktopServer::new(config).start()`, then `block_on(wait_for_ready(server.origin(), timeout))`. If readiness fails, explicitly shut down the server; do not drop the handle or discard an `Unconfirmed` result.
+5. Only after readiness succeeds, create the WebView with the exact server origin and mandatory navigation/popup guards.
+6. Retain the `ServerHandle` in application-owned state that outlives the setup callback (for example, state shared with the code after `run_return`). When the Tauri event loop exits, take the handle and perform the bounded shutdown sequence in §10–§11.
+
+These are **alternative application startup flows**: use pre-start resolution when the application can obtain its data directory before Tauri setup; use setup-time resolution when it depends on `AppHandle::path()`. Do not mix the orderings. In both cases the application—not the package—chooses the database location, creates the directory, and owns migrations/backups. The package does not create, migrate, back up, or choose the location of the database file.
+
+The POC proves the server lifecycle using pre-start setup and demonstrates the WebView controls application-side. It does not prove the Tauri `AppHandle::path()` startup variant; that variant is an integration pattern to validate in the implementation and platform test matrix. Logging guard retention is covered by POC tests; the degraded `AlreadyInstalled` path is documented but not production-hardened.
 
 ---
 
@@ -358,6 +370,8 @@ sequenceDiagram
     participant TAU as Tauri 2 runtime
     participant WV as WebView
 
+    note over APP,PKG: Pre-start path-resolution pattern shown. For AppHandle::path(), build Tauri first and perform backend startup inside setup before creating the WebView (see §5.2).
+    APP->>APP: 0. Resolve/create per-user data directory; construct DesktopConfig
     PKG->>PKG: 1. Bind listener internally on 127.0.0.1:0
     PKG->>PKG: 2. Validate allowlists; build isolated Env; APP_URL=http://127.0.0.1:<port>
     PKG->>LR: 3. ApplicationBuilder::try_create()
