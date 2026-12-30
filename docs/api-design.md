@@ -143,7 +143,7 @@ impl ServerHandle {
 - **Why public:** It is the only way to shut down cleanly and the only source of the bound `base_url`/`origin` after start. It must be public so Tauri `setup`/main can hold it across the event loop.
 - **Owner:** Returned by `DesktopServer::start`; consumed by `shutdown(self)`. On unconfirmed termination, `shutdown()` returns the handle **still owned** (inside `ShutdownError::Unconfirmed`) so the caller cannot accidentally drop it.
 - **Lifecycle:** `start()` → `shutdown(self)` for observable bounded shutdown. After confirmed termination (Ok or confirmed error), the task has exited and its `LogGuard` is dropped. After an unconfirmed shutdown, the caller receives the still-owned handle and may retry. If that handle is dropped, `Drop` requests task cancellation; the task retains its own `LogGuard` until it actually exits.
-- **Drop policy (safety fallback):** `ServerHandle` implements `Drop`. If a live handle is dropped without a confirmed `shutdown()`, it requests cancellation through the task's `AbortHandle`. `Drop` cannot await task termination, so it does not promise a bounded completion result. The server task owns the `LogGuard`; therefore the guard is not dropped merely because the public handle is dropped, and remains alive until the task future is actually destroyed. A task stuck in non-yielding work may not observe cancellation until it yields; process termination remains the only hard cutoff. Applications should still call `shutdown()` and inspect its result during normal exit.
+- **Drop policy (safety fallback):** `ServerHandle` implements `Drop`. If a live handle is dropped without a confirmed `shutdown()`, it requests cancellation through the task's `AbortHandle`. `Drop` cannot await task termination, so it does not promise a bounded completion result. The server task owns the `LogGuard`; therefore the guard is not dropped merely because the public handle is dropped, and remains alive until the task future is actually destroyed. A task stuck in non-yielding work may not observe cancellation until it yields; process termination remains the only hard cutoff. Applications should still call `shutdown()` and inspect its result during normal exit. Because a type with `Drop` cannot move fields directly out of `self`, the implementation must store the join handle (and any other fields needed by `shutdown`) in `Option` or an equivalent internal ownership wrapper; `shutdown(mut self)` takes the fields, and restores the live task into the returned `Unconfirmed` handle when termination cannot be confirmed.
 
 - **Error behavior:** `ShutdownError` (see §4.5):
   - `ShutdownError::Server(DesktopError)` — termination confirmed; server reported an error during graceful drain.
@@ -239,7 +239,7 @@ if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
                     let _ = e;
                 }
                 Err(ShutdownError::Unconfirmed { server, .. }) => {
-                    std::mem::forget(server);
+                    drop(server);
                     std::process::exit(1);
                 }
             }
@@ -255,11 +255,11 @@ Ok((server, origin))
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (server, origin) = tauri::async_runtime::block_on(start_backend())?;
 
-    // Build and run Tauri here, keeping `server` alive for the full event loop.
-    // The application-owned integration below illustrates the WebView guards
-    // and the bounded shutdown that runs after the event loop exits.
+    // Build the Tauri app with `origin`, then run its event loop here.
+    // Keep `server` in scope until run_return() has returned.
     let _ = origin;
-    let _ = server;
+    // After the event loop exits, use the bounded shutdown sequence below.
+    tauri::async_runtime::block_on(server.shutdown())?;
     Ok(())
 }
 ```
