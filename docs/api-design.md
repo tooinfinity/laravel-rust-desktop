@@ -53,7 +53,7 @@ The API does **not** provide:
 |------|------|----------------|
 | `DesktopConfig` | struct | Configuration passed to `DesktopServer::new`. Requires the application's absolute Laravel base path (`app_base_path`), and accepts two reviewed environment allowlists: non-security metadata (`extra_env`: `APP_NAME`) and database connection settings (`database_env`: `DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). |
 | `DesktopServer` | struct | Entry point. Owns config; bootstraps the Laravel Rust application (including binding the loopback listener) and starts serving via `start()`. Only one start attempt is permitted per process. |
-| `ServerHandle` | struct | Owning handle to a running server: the task `JoinHandle`, shutdown sender, and abort handle. The server task owns the `LogGuard`. Self-consuming `shutdown()` provides bounded graceful shutdown; dropping the handle requests cancellation. Also the source of the dynamic `base_url`/`origin` after start. |
+| `ServerHandle` | struct | Owning handle to a running server: the task `JoinHandle`, shutdown sender, and abort handle. Any `LogGuard` created by the package is owned by the server task; an already-installed subscriber remains externally owned. Self-consuming `shutdown()` provides bounded graceful shutdown; dropping the handle requests cancellation. Also the source of the dynamic `base_url`/`origin` after start. |
 | `DesktopError` | enum | Startup, I/O, and runtime errors from `DesktopServer::start()` and the server task (`Io`, `Startup`, `Runtime`). Shutdown results are reported separately via `ShutdownError`. |
 | `ShutdownError` | enum | Shutdown outcome: confirmed `Server(DesktopError)` or `Unconfirmed { error, server }` carrying the still-owned handle. |
 | `wait_for_ready` | fn | Polls `GET /up` until ready or timeout. Free function for reuse and testing. |
@@ -147,7 +147,7 @@ impl ServerHandle {
 }
 ```
 
-- **Responsibility:** Own the running server's control handles: the task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. The server task owns the `LogGuard`, keeping logging alive until the task actually exits. `shutdown()` stops accepting, drains in-flight requests (bounded graceful phase), then requests forced cancellation if needed.
+- **Responsibility:** Own the running server's control handles: the task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. When `init_logging()` creates a `LogGuard`, the server task owns it and keeps it alive until the task actually exits; an `AlreadyInstalled` subscriber is externally owned. `shutdown()` stops accepting, drains in-flight requests (bounded graceful phase), then requests forced cancellation if needed.
 - **Why public:** It is the only way to shut down cleanly and the only source of the bound `base_url`/`origin` after start. It must be public so Tauri `setup`/main can hold it across the event loop.
 - **Owner:** Returned by `DesktopServer::start`; consumed by `shutdown(self)`. On unconfirmed termination, `shutdown()` returns the handle **still owned** (inside `ShutdownError::Unconfirmed`) so the caller cannot accidentally drop it.
 - **Lifecycle:** `start()` → `shutdown(self)` for observable bounded shutdown. After confirmed termination (Ok or confirmed error), the task has exited and its `LogGuard` is dropped. After an unconfirmed shutdown, the caller receives the still-owned handle and may retry. If that handle is dropped, `Drop` requests task cancellation; the task retains its own `LogGuard` until it actually exits.
@@ -338,7 +338,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 
 | Criterion | How the API addresses it |
 |-----------|--------------------------|
-| Ownership and lifetime | `ServerHandle` owns task/shutdown/abort control handles; the server task owns `LogGuard`. `shutdown(self)` provides bounded confirmation; `Unconfirmed` returns the handle still owned. Dropping any live handle requests cancellation, while task-owned logging remains alive until task exit. |
+| Ownership and lifetime | `ServerHandle` owns task/shutdown/abort control handles; a package-created `LogGuard` is task-owned, while an `AlreadyInstalled` subscriber is externally owned. `shutdown(self)` provides bounded confirmation; `Unconfirmed` returns the handle still owned. Dropping any live handle requests cancellation, while task-owned logging remains alive until task exit. |
 | Laravel app construction + boot | `DesktopServer::start` validates/applies `APP_BASE_PATH`, then sequences `try_create()` → `boot()` → process-wide start gate → `init_logging()` → `into_router()`; a package-created guard is task-owned. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
@@ -347,7 +347,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Shutdown semantics | Two bounded phases (graceful drain + forced cancellation); worst-case `2 × timeout`; unconfirmed termination returns owned handle. Dropping a live handle requests cancellation but cannot synchronously await it; process exit remains the hard cutoff for a non-yielding task. |
 | Tauri integration | Runs on `tauri::async_runtime` (no second Tokio runtime); `block_on` for startup/shutdown, `spawn` for the server task; `app.run_return()` owns exit. The application owns WebView creation and must enforce navigation/popup guards and Tauri hardening; the crate API does not. |
 | Async runtime compatibility | Compatible with Tauri's global multi-thread Tokio runtime; does not require `#[tokio::main]`. |
-| Testability | Absolute base-path validation, the process-wide single-start gate, `wait_for_ready()`, and `DesktopError` are independently testable; `DesktopServer::start`'s logging installation is an internal test seam (the POC's `install_logging` flag) and is not exposed through `DesktopConfig`. |
+| Testability | Test absolute base-path resolution while the process working directory is unrelated; verify required runtime directories; test the process-wide single-start gate in a subprocess (second start rejected while active and after shutdown); verify task-owned `LogGuard` survives handle drop until task exit; and verify `AlreadyInstalled` leaves guard lifetime with the external installer. `wait_for_ready()` and `DesktopError` are independently testable. |
 
 ---
 
