@@ -198,7 +198,7 @@ pub enum ShutdownError {
 ## 5. Illustrative usage
 
 ```rust
-use laravel_rust_desktop::{DesktopConfig, DesktopServer, ShutdownError, wait_for_ready};
+use laravel_rust_desktop::{DesktopConfig, DesktopServer, ServerHandle, ShutdownError, wait_for_ready};
 use std::time::Duration;
 
 async fn start_backend() -> Result<(laravel_rust_desktop::ServerHandle, url::Url), Box<dyn std::error::Error>> {
@@ -235,17 +235,17 @@ if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
     // Readiness failed: shut down the server rather than dropping the handle.
     match server.shutdown().await {
         Ok(()) => {}
-        Err(ShutdownError::Server(e)) => {
-            // Termination confirmed; the server error is reported elsewhere.
-            let _ = e;
+        Err(ShutdownError::Server(error)) => {
+            // Termination is confirmed, but report the server failure.
+            eprintln!("server shutdown reported: {error}");
         }
         Err(ShutdownError::Unconfirmed { server, .. }) => {
             // The task may still be running. Retry shutdown; if it is still
             // unconfirmed, dropping that returned handle requests cancellation.
             match server.shutdown().await {
                 Ok(()) => {}
-                Err(ShutdownError::Server(e)) => {
-                    let _ = e;
+                Err(ShutdownError::Server(error)) => {
+                    eprintln!("server shutdown reported: {error}");
                 }
                 Err(ShutdownError::Unconfirmed { server, .. }) => {
                     drop(server);
@@ -267,15 +267,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build the Tauri app with `origin`, then run its event loop here.
     // Keep `server` in scope until run_return() has returned.
     let _ = origin;
-    // After the event loop exits, use the bounded shutdown sequence below.
-    tauri::async_runtime::block_on(server.shutdown())?;
+    // After the event loop exits, use the same bounded shutdown helper shown below.
+    shutdown_backend(server);
     Ok(())
+}
+
+// Retain/retry an unconfirmed handle; never let `?` discard it implicitly.
+fn shutdown_backend(server: ServerHandle) {
+    match tauri::async_runtime::block_on(server.shutdown()) {
+        Ok(()) => {}
+        Err(ShutdownError::Server(error)) => {
+            eprintln!("server shutdown reported: {error}");
+        }
+        Err(ShutdownError::Unconfirmed { error, server }) => {
+            eprintln!("server shutdown was not confirmed; retrying: {error}");
+            match tauri::async_runtime::block_on(server.shutdown()) {
+                Ok(()) => {}
+                Err(ShutdownError::Server(error)) => {
+                    eprintln!("server shutdown reported after retry: {error}");
+                }
+                Err(ShutdownError::Unconfirmed { error, server }) => {
+                    eprintln!("server termination remains unconfirmed: {error}");
+                    // Drop requests cancellation; process exit is the hard cutoff.
+                    drop(server);
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
 }
 ```
 
 This example demonstrates the **pre-start pattern**: the data directory and `DesktopConfig` are resolved before Tauri is built, and the server is started on Tauri's runtime before the event loop. The `start_backend()` future is driven with `tauri::async_runtime::block_on`; it does not create a second runtime or require `#[tokio::main]`. It does not demonstrate the `AppHandle::path()` pattern.
 
-For the **Tauri setup pattern**, reverse that ordering: build the Tauri application first; in its `setup` callback, resolve/create the application-data directory with the provided `AppHandle`, build `DesktopConfig`, call `tauri::async_runtime::block_on(DesktopServer::new(config).start())`, and then call `block_on(wait_for_ready(...))` before creating the WebView. Store the resulting `ServerHandle` in application-owned state (for example, an `Arc<Mutex<Option<ServerHandle>>>` shared with the code that runs after `run_return`). After the event loop exits, take the handle and perform the shutdown sequence shown below. Do not attempt to resolve an `AppHandle` path during pre-start configuration.
+For the **Tauri setup pattern**, reverse that ordering: build the Tauri application first; in its `setup` callback, resolve/prepare the Laravel runtime root and the per-user application-data directory separately, build `DesktopConfig`, and call `tauri::async_runtime::block_on(DesktopServer::new(config).start())`. If `wait_for_ready(...)` fails, call `shutdown_backend(server)` before returning the setup error; do not let `?` implicitly drop the live handle. On success, store the `ServerHandle` in application-owned state (for example, an `Arc<Mutex<Option<ServerHandle>>>` shared with the code that runs after `run_return`). After the event loop exits, take the handle and call `shutdown_backend(server)`. Do not attempt to resolve an `AppHandle` path during pre-start configuration.
 
 The following Tauri integration is an **illustrative application-owned sketch**, not a crate-provided helper. The imports, application error conversion, and event-loop details are omitted; the navigation predicate is shown below so its required behavior is explicit. The application must also set `withGlobalTauri: false` and avoid unnecessary capabilities/commands in `tauri.conf.json`. Omitting the navigation/popup guards or Tauri hardening leaves the WebView unprotected (`docs/architecture.md` §3.3 and §9).
 
