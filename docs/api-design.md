@@ -117,15 +117,15 @@ impl DesktopServer {
 
 - **Responsibility:** The single entry point. `new` stores the config; `start` performs the full boot sequence:
   1. Validate `app_base_path` as an absolute existing directory, canonicalize it, require the Laravel runtime directories, and set `APP_BASE_PATH` to that value. Validate `extra_env` and `database_env` against their reviewed allowlists.
-  2. Bind the ephemeral loopback listener `127.0.0.1:0` internally and derive `APP_URL`/`origin`; build isolated `Env` (allowlisted metadata/database values applied; fixed package values and `APP_BASE_PATH`/`APP_URL` take precedence).
-  3. `ApplicationBuilder::try_create()` → `boot().await`.
-  4. Immediately before logging initialization, acquire the process-wide one-shot start gate. If another start has already reached this point, return `DesktopError::Startup` without initializing logging or spawning a server. The gate is never released, even after shutdown or a later logging/startup error.
+  2. Acquire the process-wide one-shot start gate. If another valid start has already acquired it, return `DesktopError::Startup` before binding, booting Laravel, or initializing logging. The gate is never released after acquisition, including after a later startup error or shutdown.
+  3. Bind the ephemeral loopback listener `127.0.0.1:0` internally and derive `APP_URL`/`origin`; build isolated `Env` (allowlisted metadata/database values applied; fixed package values and `APP_BASE_PATH`/`APP_URL` take precedence).
+  4. `ApplicationBuilder::try_create()` → `boot().await`.
   5. Call `init_logging()`. If it returns a `LogGuard`, move that guard into the server task. If it returns `AlreadyInstalled`, rely on the existing subscriber owner to retain its own guard for the process lifetime; do not claim the package owns that guard.
   6. `into_router()` → `axum::serve(listener, router).with_graceful_shutdown(...)` spawned on `tauri::async_runtime`.
   7. Move any package-created `LogGuard` into the server task; return a `ServerHandle` owning the task `JoinHandle`, shutdown sender, and abort handle. The dynamic `base_url`/`origin` are available via the returned handle.
 - **Why public:** It is the package's primary entry point. Without it, callers cannot bootstrap a desktop server.
 - **Owner:** The caller creates and owns it until `start()` consumes it.
-- **Lifecycle:** `new` → `start(self)` → `ServerHandle`. `DesktopServer` is consumed by `start()` so boot cannot be half-applied. The process-wide start gate is acquired immediately before logging initialization and is never released, including after server shutdown or a later startup error; a second start attempt in the same process returns `DesktopError::Startup`. A fresh process is required to start another instance.
+- **Lifecycle:** `new` → `start(self)` → `ServerHandle`. `DesktopServer` is consumed by `start()` so boot cannot be half-applied. The process-wide start gate is acquired after configuration validation and before listener binding/application boot; it is never released, including after a later startup error or server shutdown; a second start attempt in the same process returns `DesktopError::Startup`. A fresh process is required to start another instance.
 - **Error behavior:**
   - `DesktopError::Io` — listener binding and socket I/O failures (e.g. `bind()` on `127.0.0.1:0`, `AddrInUse`).
   - `DesktopError::Startup` — process-wide single-start gate already consumed, invalid `app_base_path`, environment validation, Laravel application construction/boot, and logging initialization failures (`try_create`, `boot`, `init_logging`); any resources acquired so far are cleaned up before returning.
@@ -339,7 +339,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 | Criterion | How the API addresses it |
 |-----------|--------------------------|
 | Ownership and lifetime | `ServerHandle` owns task/shutdown/abort control handles; a package-created `LogGuard` is task-owned, while an `AlreadyInstalled` subscriber is externally owned. `shutdown(self)` provides bounded confirmation; `Unconfirmed` returns the handle still owned. Dropping any live handle requests cancellation, while task-owned logging remains alive until task exit. |
-| Laravel app construction + boot | `DesktopServer::start` validates/applies `APP_BASE_PATH`, then sequences `try_create()` → `boot()` → process-wide start gate → `init_logging()` → `into_router()`; a package-created guard is task-owned. |
+| Laravel app construction + boot | `DesktopServer::start` validates/applies `APP_BASE_PATH`, acquires the process-wide start gate, then sequences listener binding → `try_create()` → `boot()` → `init_logging()` → `into_router()`; a package-created guard is task-owned. |
 | Server startup + readiness | `start()` spawns `axum::serve` + graceful shutdown; `wait_for_ready()` polls `GET /up` separately so callers control the timeout. |
 | Dynamic endpoint discovery | `ServerHandle::base_url()`/`origin()` expose the dynamically assigned `APP_URL` after `start()`. |
 | Configuration | `DesktopConfig` is the only input; package requires and applies absolute `app_base_path` as `APP_BASE_PATH`, fixes `APP_ENV=production`, `APP_DEBUG=false`, loopback-only, fresh `APP_KEY`, isolated env, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and in-memory cache/session/queue. `extra_env` is restricted to a reviewed v0.1.0 allowlist (`APP_NAME`); `database_env` is restricted to the reviewed database allowlist (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). Any other key (including all fixed keys) is rejected with `DesktopError::Startup`. |
