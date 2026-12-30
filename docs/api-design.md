@@ -150,7 +150,7 @@ pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> 
 - **Why public:** Readiness is a cross-cutting concern; callers (Tauri `setup`, tests) need it without re-implementing the probe. It is a free function (no state) so it is easy to unit-test and mock.
 - **Owner:** None (stateless). The caller supplies `origin` and `timeout`.
 - **Lifecycle:** One-shot async operation; completes when ready or times out.
-- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not an exact HTTP loopback origin: scheme `http`, host IPv4 `127.0.0.1`, an explicit nonzero port, no credentials, no query, no fragment, and an empty path (the base origin only). Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
+- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not an exact HTTP loopback origin: scheme `http`, host IPv4 `127.0.0.1`, an explicit nonzero port, no credentials, no query, no fragment, and the root path (`/`) only. The `url::Url` parser canonicalizes an origin URL such as `http://127.0.0.1:12345` to a URL whose path is `/`, so this is the normal representation returned by `ServerHandle::origin()`; non-root paths are rejected. Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
 
 ### 4.5 Error types
 
@@ -204,12 +204,12 @@ let server = match DesktopServer::new(config).start().await {
 };
 
 // 3. Discover the dynamic endpoint.
-let origin = server.origin(); // http://127.0.0.1:<port>
+let origin = server.origin().clone(); // owned URL: http://127.0.0.1:<port>
 
 // 4. Wait for readiness before opening the WebView.
 // On timeout the server remains running: the caller must shut it down explicitly,
 // and must not discard a ShutdownError::Unconfirmed (which still owns the handle).
-if let Err(error) = wait_for_ready(origin, Duration::from_secs(10)).await {
+if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
     // Readiness failed: shut down the server rather than dropping the handle.
     match server.shutdown().await {
         Ok(()) => {}
@@ -241,23 +241,29 @@ if let Err(error) = wait_for_ready(origin, Duration::from_secs(10)).await {
 server.shutdown().await?; // consumes handle; drops LogGuard on confirmed termination
 ```
 
-The following Tauri integration code is owned and required by the **application**; it is not provided or enforced by this crate's API. Omitting the navigation/popup guards or Tauri hardening leaves the WebView unprotected (`docs/architecture.md` §3.3 and §9):
+The following Tauri integration is an **illustrative application-owned sketch**, not a crate-provided helper. The imports, application error conversion, and event-loop details are omitted; the navigation predicate is shown below so its required behavior is explicit. The application must also set `withGlobalTauri: false` and avoid unnecessary capabilities/commands in `tauri.conf.json`. Omitting the navigation/popup guards or Tauri hardening leaves the WebView unprotected (`docs/architecture.md` §3.3 and §9).
+
+Clone the origin before creating the setup closure. This gives the closure owned values and leaves `server` available for shutdown after the event loop exits:
 
 ```rust
+let entry_url = origin.clone();
+let navigation_origin = origin.clone();
+
 tauri::Builder::default()
-    // Application tauri.conf.json must also set `withGlobalTauri: false` and
-    // avoid unnecessary capabilities/commands.
     .setup(move |app| {
-        // REQUIRED: create the WebView on the bound origin and install the
-        // exact-origin navigation guard and popup denial.
-        WebviewWindowBuilder::new(app, "main", WebviewUrl::External(entry_url))
-            .on_navigation(move |url| is_allowed_navigation(&origin, url))
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::External(entry_url.clone()))
+            .on_navigation(move |url| is_allowed_navigation(&navigation_origin, url))
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .build()?;
         Ok(())
     })
     .build(tauri::generate_context!())?
     .run_return(|_handle, event| { /* ... */ });
+
+// Application-owned predicate: allow navigation only to the backend's origin.
+fn is_allowed_navigation(origin: &url::Url, candidate: &url::Url) -> bool {
+    candidate.origin() == origin.origin()
+}
 
 // event loop exited → shutdown the backend (blocks safely now)
 match tauri::async_runtime::block_on(server.shutdown()) {
