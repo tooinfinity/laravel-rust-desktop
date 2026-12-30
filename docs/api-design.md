@@ -49,8 +49,8 @@ The API does **not** provide:
 
 | Type | Kind | Responsibility |
 |------|------|----------------|
-| `DesktopConfig` | struct | Configuration passed to `DesktopServer::new`. Package fixes loopback-only binding, production defaults, and in-memory cache/session/queue. The only inputs are two reviewed allowlists: non-security metadata (`extra_env`: `APP_NAME`) and application-owned database connection settings (`database_env`: `DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). |
-| `DesktopServer` | struct | Entry point. Owns config; bootstraps the Laravel Rust application (including binding the loopback listener) and starts serving via `start()`. |
+| `DesktopConfig` | struct | Configuration passed to `DesktopServer::new`. Requires the application's absolute Laravel base path (`app_base_path`), and accepts two reviewed environment allowlists: non-security metadata (`extra_env`: `APP_NAME`) and database connection settings (`database_env`: `DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`). |
+| `DesktopServer` | struct | Entry point. Owns config; bootstraps the Laravel Rust application (including binding the loopback listener) and starts serving via `start()`. Only one start attempt is permitted per process. |
 | `ServerHandle` | struct | Owning handle to a running server: the task `JoinHandle`, shutdown sender, and abort handle. The server task owns the `LogGuard`. Self-consuming `shutdown()` provides bounded graceful shutdown; dropping the handle requests cancellation. Also the source of the dynamic `base_url`/`origin` after start. |
 | `DesktopError` | enum | Startup, I/O, and runtime errors from `DesktopServer::start()` and the server task (`Io`, `Startup`, `Runtime`). Shutdown results are reported separately via `ShutdownError`. |
 | `ShutdownError` | enum | Shutdown outcome: confirmed `Server(DesktopError)` or `Unconfirmed { error, server }` carrying the still-owned handle. |
@@ -68,6 +68,8 @@ For each item: responsibility, why public, owner, lifecycle, error behavior.
 
 ```rust
 pub struct DesktopConfig {
+    /// Absolute path to the Laravel application root (contains public/, resources/, storage/).
+    pub app_base_path: std::path::PathBuf,
     /// Application metadata; only allowlisted keys accepted (`APP_NAME`).
     pub extra_env: Vec<(String, String)>,
     /// Application-owned database connection settings; only the reviewed
@@ -78,15 +80,17 @@ pub struct DesktopConfig {
 }
 ```
 
-- **Responsibility:** Holds optional application configuration supplied by the application. The package fixes everything security- and lifecycle-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. Inputs are separated into two explicit, reviewed v0.1.0 allowlists:
+- **Responsibility:** Holds application configuration supplied by the application. `app_base_path` is required and must be an absolute path to the prepared Laravel application root; the package validates that it is absolute and an existing directory, canonicalizes it, and sets `APP_BASE_PATH` to that canonical path before `try_create()`. The root must contain Laravel's runtime resources (`public/`, `resources/`, and `storage/`); `storage/` must be writable. The package does not copy or provision application resources. If a packaged app's resource directory is read-only, the application must prepare a suitable writable runtime tree (for example, under per-user application data) and pass that path. The package fixes everything security- and lifecycle-relevant: `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` derived from the bound port, `127.0.0.1` only, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, `LOG_LEVEL=warn`, and a fresh `APP_KEY` per instance. Inputs are separated into two explicit, reviewed v0.1.0 allowlists:
   - `extra_env` accepts only non-security metadata keys: **`APP_NAME` only** (the only non-fixed variable used by the POC).
   - `database_env` accepts only reviewed Laravel Rust 0.6.0 database connection keys: **`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`**. This is the supported v0.1.0 mechanism for configuring the application's default database connection (for example a SQLite file URL or PostgreSQL/MySQL `DATABASE_URL`, provided the application enables the corresponding Laravel Rust database feature). Named/custom connections beyond Laravel Rust's env-configured default connection remain application/framework-owned and are not configured through this struct in v0.1.0. Database values may contain credentials: they are kept in memory, passed only into the isolated application environment, and must never be logged or echoed in errors (M12).
   Any key not on the relevant allowlist — including fixed package keys (`APP_ENV`, `APP_DEBUG`, `APP_URL`, `APP_KEY`, `LOG_CHANNEL`, `LOG_LEVEL`, `CACHE_STORE`, `SESSION_DRIVER`, `QUEUE_CONNECTION`) — is rejected. Neither input can override fixed package configuration or other framework/lifecycle assumptions. Additional keys must be added explicitly to the appropriate allowlist in a future version after security/lifecycle review; callers cannot extend either allowlist.
 - **Why public:** Callers must construct it to create a `DesktopServer`. It is the configuration seam.
-- **Owner:** The application constructs it; `DesktopServer` borrows/consumes it at `start()`.
+- **Owner:** The application resolves/prepares the Laravel application root and constructs the config; `DesktopServer` consumes it at `start()`.
 - **Lifecycle:** Created before `DesktopServer::new`; consumed (or cloned) by `start()`. No state after construction.
-- **Error behavior:** None (infallible struct). Validation of `extra_env` and `database_env` against their allowlists happens inside `start()`; any rejected key surfaces as `DesktopError::Startup` before the application boots.
+- **Error behavior:** None (infallible struct). Validation of `app_base_path` (absolute, existing directory, canonicalizable) and the `extra_env`/`database_env` allowlists happens inside `start()`; invalid input surfaces as `DesktopError::Startup` before Laravel boots. The implementation must not silently fall back to the process working directory.
 
+> **Application root versus writable data directory:** `app_base_path` and the per-user application-data directory are separate concerns. `app_base_path` identifies the Laravel runtime tree; the database file and other user data belong under per-user application data. The runtime tree must provide `public/`, `resources/`, and writable `storage/` paths. Tauri's resource directory may be read-only after packaging, so the application must provision a writable runtime tree when necessary; this package does not copy assets or choose that location.
+>
 > **Persistent SQLite storage:** A relative URL such as `sqlite://storage/app.sqlite?mode=rwc` is not a production desktop default: its location depends on the process working directory, which can vary between development, shortcuts, packaged launches, and operating systems. The application must resolve its platform-appropriate, per-user application-data directory, create it with appropriate permissions, and pass an **absolute** SQLite file URL through `database_env`. The package does not choose or create the application's data directory. There are two application-owned startup patterns:
 >
 > 1. **Resolve before Tauri setup (pre-start pattern):** use a platform path provider before calling `DesktopServer::start()`. This is the sequence shown in §5: resolve/create the directory, construct `database_env`, start the server, wait for readiness, then build/run Tauri and open the WebView.
@@ -110,17 +114,17 @@ impl DesktopServer {
 ```
 
 - **Responsibility:** The single entry point. `new` stores the config; `start` performs the full boot sequence:
-  1. Bind the ephemeral loopback listener `127.0.0.1:0` internally (binding is an implementation detail of `start`, not a caller-facing step), derive `APP_URL`/`origin`.
-  2. Validate `extra_env` and `database_env` against their reviewed allowlists, then build isolated `Env` (allowlisted metadata and database values applied; fixed package values and `APP_URL` from bound port take precedence).
-  3. `ApplicationBuilder::try_create()` → `boot().await` → `init_logging()` (retain `LogGuard`; degrade on `AlreadyInstalled`).
+  1. Validate/acquire the process-wide single-start gate (one `DesktopServer::start()` attempt per process); bind the ephemeral loopback listener `127.0.0.1:0` internally and derive `APP_URL`/`origin`.
+  2. Validate `app_base_path` as an absolute existing directory, canonicalize it, and set `APP_BASE_PATH` to that value. Validate `extra_env` and `database_env` against their reviewed allowlists, then build isolated `Env` (allowlisted metadata/database values applied; fixed package values and `APP_URL` from the bound port take precedence).
+  3. `ApplicationBuilder::try_create()` → `boot().await` → `init_logging()`. If it returns a `LogGuard`, move that guard into the server task. If it returns `AlreadyInstalled`, rely on the existing subscriber owner to retain its own guard for the process lifetime; do not claim the package owns that guard.
   4. `into_router()` → `axum::serve(listener, router).with_graceful_shutdown(...)` spawned on `tauri::async_runtime`.
-  5. Move the `LogGuard` into the server task so it remains alive for exactly the task's lifetime; return a `ServerHandle` owning the task `JoinHandle`, shutdown sender, and abort handle. The dynamic `base_url`/`origin` are available via the returned handle.
+  5. Move any package-created `LogGuard` into the server task; return a `ServerHandle` owning the task `JoinHandle`, shutdown sender, and abort handle. The dynamic `base_url`/`origin` are available via the returned handle.
 - **Why public:** It is the package's primary entry point. Without it, callers cannot bootstrap a desktop server.
 - **Owner:** The caller creates and owns it until `start()` consumes it.
-- **Lifecycle:** `new` → `start(self)` → `ServerHandle`. `DesktopServer` is consumed by `start()` so boot cannot be half-applied.
+- **Lifecycle:** `new` → `start(self)` → `ServerHandle`. `DesktopServer` is consumed by `start()` so boot cannot be half-applied. The process-wide start gate is acquired immediately before logging initialization and is never released, including after server shutdown or a later startup error; a second start attempt in the same process returns `DesktopError::Startup`. A fresh process is required to start another instance.
 - **Error behavior:**
   - `DesktopError::Io` — listener binding and socket I/O failures (e.g. `bind()` on `127.0.0.1:0`, `AddrInUse`).
-  - `DesktopError::Startup` — Laravel application construction, boot, environment validation, and logging initialization failures (`try_create`, `boot`, `init_logging`); any resources acquired so far are cleaned up before returning.
+  - `DesktopError::Startup` — process-wide single-start gate already consumed, invalid `app_base_path`, environment validation, Laravel application construction/boot, and logging initialization failures (`try_create`, `boot`, `init_logging`); any resources acquired so far are cleaned up before returning.
   - `DesktopError::Runtime` — server-task and shutdown failures after the server has started (task panic, forced-cancellation timeout, drain timeout). These are runtime failures, not startup failures.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
@@ -198,8 +202,10 @@ async fn start_backend() -> Result<(laravel_rust_desktop::ServerHandle, url::Url
 // with a platform path provider BEFORE starting Tauri. This example uses
 // that pattern. If using Tauri's AppHandle path resolver instead, use the
 // alternative setup-first sequence described below.
+let app_base_path = resolve_and_prepare_writable_laravel_runtime_root()?;
 let absolute_sqlite_url = resolve_and_create_app_data_sqlite_url()?;
 let config = DesktopConfig {
+    app_base_path,
     extra_env: Vec::new(),
     // Enable the matching Laravel Rust database feature (e.g. database-sqlite).
     database_env: vec![
@@ -346,7 +352,7 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 1. **Should `DesktopServer::start` wait for readiness internally?** The proposal keeps them separate so callers control the timeout. Counter-argument: a combined `start_and_wait` reduces misuse. Deferred to implementation PR.
 2. **Should `DesktopConfig` allow overriding `APP_ENV`/`APP_DEBUG`/`LOG_LEVEL` or adding more `extra_env`/`database_env` keys?** v0.1.0 fixes security/lifecycle values and restricts inputs to the reviewed allowlists (`APP_NAME`; the Laravel Rust database connection keys). A future version may add explicit, audited override fields or extend the allowlists after review.
 3. **Default timeouts:** The POC uses `SHUTDOWN_TIMEOUT = 5s` (worst-case `10s`) and startup `10s`. Are these acceptable for all desktop platforms? Unverified on Windows/macOS.
-4. **Multiple `DesktopServer` instances per process:** Two instances bind different ephemeral ports; only the first can install the global `LogGuard` (subsequent ones degrade to `AlreadyInstalled`). Is simultaneous multi-instance support required? Untested.
+4. **Multiple server instances per process:** v0.1.0 explicitly rejects a second `DesktopServer::start()` attempt in the same process, including after the first server has shut down. Laravel Rust logging installs a process-global subscriber, and its `LogGuard` lifetime cannot safely be modeled as one independent guard per concurrent server. Multiple independent desktop processes remain supported because each has its own subscriber and ephemeral port. Revisit only with a process-scoped logging owner and dedicated lifecycle tests.
 5. **Authentication hook:** No auth primitive exists in v0.1.0. A future version needs a way for applications to register middleware/auth on mutating routes — outside this crate (application responsibility) or via a Laravel Rust API that does not yet exist.
 6. **WebView integration helper:** Should a future version provide a Tauri integration helper that installs the exact-origin navigation guard and popup denial? v0.1.0 keeps WebView creation application-owned as a mandatory integration requirement (`docs/architecture.md` §9); the crate API cannot enforce it today.
 
