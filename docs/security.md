@@ -21,7 +21,7 @@ The core premise: **laravel-rust-desktop serves a Laravel Rust application over 
 3. **Minimal Tauri IPC surface.** `withGlobalTauri: false`; no capability files; no permissions; no custom commands or plugins in v0.1.0. IPC is allowlisted to specific commands only; the default (proven in the POC) is that `__TAURI_INTERNALS__.invoke` calls are denied.
 4. **No transport-layer authentication.** Loopback binding restricts **reachability** to local processes; it does **not** authenticate any caller. There is no TLS, no mTLS, no Unix-domain socket, and no shared secret at the transport layer in v0.1.0.
 5. **Application-owned authentication.** Authentication (if any) on mutating HTTP endpoints is the application's responsibility, implemented at the route/middleware layer. The package provides no auth primitive in v0.1.0.
-6. **Fail closed on startup.** If binding, booting, or `DesktopServer::start()` fails, the package returns an error and cleans up owned resources rather than exposing a partially-started server. Readiness failure (`wait_for_ready` timeout) is a separate concern: the server remains running after a readiness timeout, and the caller owns cleanup — it must explicitly shut down the server rather than drop the handle. See `docs/api-design.md` §4.2 and §4.4 for the required sequence.
+6. **Fail closed on startup.** If binding, booting, or `DesktopServer::start()` fails, the package returns an error and cleans up owned resources rather than exposing a partially-started server. Readiness failure (`wait_for_ready` timeout) is a separate concern: the server remains running after a readiness timeout, and the caller owns cleanup. The normal exit path MUST call `ServerHandle::shutdown()` so the caller receives bounded, observable confirmation of termination. Dropping the handle is only a safety fallback: `Drop` requests task cancellation but cannot await or confirm that the task has terminated. The server task owns the `LogGuard`, which remains alive until that task exits. See `docs/api-design.md` §4.2 and §4.4 for the required sequence.
 
 ---
 
@@ -223,7 +223,7 @@ The index page sets:
 
 ### 5.11 Logging and error-message exposure
 
-- `LogGuard` is held for the backend lifetime and dropped only after confirmed shutdown termination.
+- `LogGuard` is owned by the server task and remains alive for the task's lifetime. It is released when the task actually exits — whether after normal graceful shutdown, cancellation requested by `ServerHandle::drop()`, task failure, or runtime teardown. A dropped handle does not confirm termination; callers should use explicit `shutdown()` on the normal exit path to obtain a bounded, observable result.
 - Error types (`DesktopError`, `ShutdownError`) return contextual messages but must not include `APP_KEY`, database credentials, route internals, or stack traces.
 - `AlreadyInstalled` (subscriber already present) degrades gracefully to the existing subscriber rather than failing startup — no fatal error that could leak state.
 
