@@ -150,7 +150,7 @@ pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> 
 - **Why public:** Readiness is a cross-cutting concern; callers (Tauri `setup`, tests) need it without re-implementing the probe. It is a free function (no state) so it is easy to unit-test and mock.
 - **Owner:** None (stateless). The caller supplies `origin` and `timeout`.
 - **Lifecycle:** One-shot async operation; completes when ready or times out.
-- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not an exact HTTP loopback origin: scheme `http`, host IPv4 `127.0.0.1`, an explicit nonzero port, no credentials, no query, no fragment, and the root path (`/`) only. The `url::Url` parser canonicalizes an origin URL such as `http://127.0.0.1:12345` to a URL whose path is `/`, so this is the normal representation returned by `ServerHandle::origin()`; non-root paths are rejected. Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
+- **Error behavior:** `std::io::Error` with `ErrorKind::TimedOut` on timeout (with detail about the last response). `InvalidInput` if `origin` is not an exact HTTP loopback origin: scheme `http`, host IPv4 `127.0.0.1`, an explicit nonzero port, no credentials, no query, no fragment, and the root path (`/`) only. The `url::Url` parser canonicalizes an origin URL such as `http://127.0.0.1:12345` to a URL whose path is `/`, so this is the normal representation returned by `ServerHandle::origin()`; non-root paths are rejected. The implementation must include a readiness test using the exact URL returned by `ServerHandle::origin()`. Network errors on individual probes are recorded as the last detail but do not fail immediately (the loop retries until timeout). **On timeout the server remains running; the caller must explicitly call `ServerHandle::shutdown()` to clean up.**
 
 ### 4.5 Error types
 
@@ -236,9 +236,8 @@ if let Err(error) = wait_for_ready(&origin, Duration::from_secs(10)).await {
     return Err(error.into());
 }
 
-// 5. (Tauri) the application opens the WebView on `origin` using the
-// mandatory integration requirements below; on exit, shut down:
-server.shutdown().await?; // consumes handle; drops LogGuard on confirmed termination
+// 5. The Tauri integration below shows how the application opens the
+// WebView on `origin` and shuts the server down after the event loop exits.
 ```
 
 The following Tauri integration is an **illustrative application-owned sketch**, not a crate-provided helper. The imports, application error conversion, and event-loop details are omitted; the navigation predicate is shown below so its required behavior is explicit. The application must also set `withGlobalTauri: false` and avoid unnecessary capabilities/commands in `tauri.conf.json`. Omitting the navigation/popup guards or Tauri hardening leaves the WebView unprotected (`docs/architecture.md` §3.3 and §9).
