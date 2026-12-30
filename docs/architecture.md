@@ -257,18 +257,18 @@ These are deferred capabilities (§13). The package must not claim it performs t
   ```rust
   match server.shutdown().await {
       Ok(()) => {}
-      Err(ShutdownError::Server(e)) => {
-          // Termination confirmed; the server error is reported elsewhere.
-          let _ = e;
+      Err(ShutdownError::Server(error)) => {
+          // Termination is confirmed, but report the server failure.
+          eprintln!("server shutdown reported: {error}");
       }
       Err(ShutdownError::Unconfirmed { server, .. }) => {
           // The task may still be running. Retry shutdown; if it is still
           // unconfirmed, dropping the returned handle requests cancellation.
-          // The task retains its LogGuard until it actually exits.
+          // Any package-created LogGuard remains task-owned until it exits.
           match server.shutdown().await {
               Ok(()) => {}
-              Err(ShutdownError::Server(e)) => {
-                  let _ = e;
+              Err(ShutdownError::Server(error)) => {
+                  eprintln!("server shutdown reported: {error}");
               }
               Err(ShutdownError::Unconfirmed { server, .. }) => {
                   drop(server);
