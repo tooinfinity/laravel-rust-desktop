@@ -197,15 +197,13 @@ pub enum ShutdownError {
 
 ## 5. Illustrative usage
 
+The first example uses the **pre-start pattern**: resolve the Laravel runtime root and per-user data directory with a platform path provider, then start the backend before constructing the Tauri application. The resolver functions below are application-owned placeholders; they must return an absolute runtime-root path and an absolute SQLite file URL. The alternative **Tauri setup pattern** is described after the example and starts Tauri before resolving paths or starting the backend.
+
 ```rust
 use laravel_rust_desktop::{DesktopConfig, DesktopServer, ServerHandle, ShutdownError, wait_for_ready};
 use std::time::Duration;
 
 async fn start_backend() -> Result<(laravel_rust_desktop::ServerHandle, url::Url), Box<dyn std::error::Error>> {
-// 1. Pre-start pattern: resolve/create the stable per-user data directory
-// with a platform path provider BEFORE starting Tauri. This example uses
-// that pattern. If using Tauri's AppHandle path resolver instead, use the
-// alternative setup-first sequence described below.
 let app_base_path = resolve_and_prepare_writable_laravel_runtime_root()?;
 let absolute_sqlite_url = resolve_and_create_app_data_sqlite_url()?;
 let config = DesktopConfig {
@@ -298,7 +296,7 @@ fn shutdown_backend(server: ServerHandle) {
 }
 ```
 
-This example demonstrates the **pre-start pattern**: the data directory and `DesktopConfig` are resolved before Tauri is built, and the server is started on Tauri's runtime before the event loop. The `start_backend()` future is driven with `tauri::async_runtime::block_on`; it does not create a second runtime or require `#[tokio::main]`. It does not demonstrate the `AppHandle::path()` pattern.
+The pre-start example resolves the data directory and `DesktopConfig` before Tauri is built, then starts the server on Tauri's runtime before the event loop. The `start_backend()` future is driven with `tauri::async_runtime::block_on`; it does not create a second runtime or require `#[tokio::main]`.
 
 For the **Tauri setup pattern**, reverse that ordering: build the Tauri application first; in its `setup` callback, resolve/prepare the Laravel runtime root and the per-user application-data directory separately, build `DesktopConfig`, and call `tauri::async_runtime::block_on(DesktopServer::new(config).start())`. If `wait_for_ready(...)` fails, call `shutdown_backend(server)` before returning the setup error; do not let `?` implicitly drop the live handle. On success, store the `ServerHandle` in application-owned state (for example, an `Arc<Mutex<Option<ServerHandle>>>` shared with the code that runs after `run_return`). After the event loop exits, take the handle and call `shutdown_backend(server)`. Do not attempt to resolve an `AppHandle` path during pre-start configuration.
 
