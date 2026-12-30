@@ -30,20 +30,20 @@ It establishes a technically justified design baseline **before** production imp
 
 ## 2. Evidence base: POC proves, architecture proposes, unverified
 
-The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = false`) depends on `laravel-rust = "=0.6.0"` and `tauri = "=2.13.1"`. All 8 POC tests pass and a headless WebView smoke test is available.
+The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = false`) depends on `laravel-rust = "=0.6.0"` and `tauri = "=2.13.1"`. All 8 POC tests pass and a headless WebView smoke test is available. The POC's `ServerHandle` owns `LogGuard` and has no cancellation-on-drop implementation; its unconfirmed-handle retention behavior must not be presented as proof of the proposed production ownership model.
 
 | Area | What the POC proves | What this architecture proposes | What remains unverified |
 |------|---------------------|---------------------------------|-------------------------|
 | Loopback bind | `BoundLoopback::bind()` binds `127.0.0.1:0`, rejects non-loopback and address conflicts; port reserved before boot. | Same mechanism, bound internally by `DesktopServer::start` (not caller-facing). | None — proven. |
-| App construction + boot | `try_create()` → `boot()` → `into_router()` works; `APP_URL` set from dynamic port. | Same sequence, plus `init_logging()` with retained `LogGuard`. | `init_logging()` under concurrent subscribers (degraded path proven only in tests). |
+| App construction + boot | `try_create()` → `boot()` → `into_router()` works; `APP_URL` set from dynamic port. | Same sequence, plus explicit `APP_BASE_PATH` and logging initialization. | Packaged runtime-root resolution and validation; `init_logging()` ownership under an existing process-global subscriber. |
 | HTTP serving | `axum::serve` + `with_graceful_shutdown` serves the router on Tauri's runtime; in-flight requests drain. | Same (Approach A). | Connection limits, idle timeout, body timeout — unavailable from public APIs. |
 | Readiness | `GET /up` polling detects readiness and timeouts. | Same. | Readiness under cold boot on slow hardware (Windows WebView2, macOS WKWebView). |
 | WebView startup | Tauri window loads `http://127.0.0.1:<port>` via `WebviewUrl::External`; navigation restricted to exact origin; popups denied. | **Application-owned** integration, not package API: exact-origin `on_navigation` guard, `on_new_window` deny, and Tauri hardening (§3.3, §9). | Cross-platform WebView behavior (WebKitGTK verified; WebView2/WKWebView not tested). |
 | IPC | `__TAURI_INTERNALS__.invoke("plugin:window|get_all_windows")` denied; `withGlobalTauri: false`, no capabilities. | **Application-owned** Tauri config (`withGlobalTauri: false`, empty capabilities, allowlisted commands). | Narrow command allowlist design for privileged local APIs. |
-| Shutdown | Two-phase shutdown (graceful drain + forced cancellation) with unconfirmed-handle retention. | Same. | Forced cutoff below framework level; DB/tick/background shutdown coordination. |
+| Shutdown | Two-phase shutdown (graceful drain + forced cancellation) with unconfirmed-handle retention. POC `ServerHandle` owns `LogGuard`; dropping an unconfirmed handle detaches the task and drops that guard. | Proposed task-owned `LogGuard` plus `Drop` cancellation fallback; this differs from the POC. | Task-owned guard retention after handle drop and cancellation-on-drop require production implementation tests; forced cutoff below framework level and DB/tick/background shutdown coordination remain unavailable. |
 | Auth / CSRF | None implemented; routes unauthenticated. | Application-level auth on mutating routes (requirement, not implementation). | Any concrete authentication mechanism. |
 
-**Bottom line:** The POC demonstrates smoke-level HTTP serve/shutdown and WebView integration only. The production architecture adopts the POC's proven mechanisms (Approach A: `into_router()` + `axum::serve`) and explicitly documents the lifecycle gaps that Laravel Rust 0.6.0 public APIs cannot close.
+**Bottom line:** The POC demonstrates smoke-level HTTP serve/shutdown and WebView integration only. The production architecture adopts the POC's proven HTTP mechanism (Approach A: `into_router()` + `axum::serve`). The proposed `APP_BASE_PATH` handling, process-wide single-start gate, task-owned `LogGuard`, and cancellation-on-drop behavior are design decisions, not POC-proven behavior; they require implementation and dedicated tests. Lifecycle gaps that Laravel Rust 0.6.0 public APIs cannot close remain explicit.
 
 ---
 
@@ -56,12 +56,13 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Responsibility | Owner | Notes |
 |----------------|-------|-------|
 | Bind ephemeral loopback port `127.0.0.1:0` before Laravel configures | `laravel-rust-desktop` | Reserves the port; derives `APP_URL`/`origin`. |
+| Set Laravel application base path | `laravel-rust-desktop` from application-supplied `DesktopConfig::app_base_path` | Validates/canonicalizes the absolute runtime-root path and sets `APP_BASE_PATH` before `try_create()`. |
 | Construct and boot the Laravel Rust application | `laravel-rust-desktop` calls `laravel-rust` | `try_create()` → `boot()` → `init_logging()` → `into_router()`. |
 | Serve the Axum router on Tauri's Tokio runtime | `laravel-rust-desktop` | Approach A: `axum::serve` + `with_graceful_shutdown`; no second runtime. |
 | Readiness detection via `GET /up` | `laravel-rust-desktop` | Polls loopback until 200 or timeout. |
-| Own the server task and keep `LogGuard` alive for its lifetime | `laravel-rust-desktop` | The task owns `LogGuard`; `ServerHandle` owns join/shutdown/abort controls. Explicit shutdown confirms termination; dropping a live handle requests cancellation. |
+| Own the server task and keep `LogGuard` alive for its lifetime | `laravel-rust-desktop` | Proposed task ownership; `ServerHandle` owns join/shutdown/abort controls. Explicit shutdown confirms termination; dropping a live handle requests cancellation. This ownership differs from the POC and requires production tests. |
 | Graceful shutdown trigger and cleanup | `laravel-rust-desktop` (called by application on Tauri exit) | Application calls `block_on(server.shutdown())` after `app.run_return()` returns; package performs bounded shutdown. |
-| Validate and apply allowlisted application configuration | `laravel-rust-desktop` | Rejects non-allowlisted keys; keeps package security/lifecycle settings fixed; supports reviewed database settings through `database_env`. |
+| Validate and apply allowlisted application configuration | `laravel-rust-desktop` | Requires absolute `app_base_path` and sets `APP_BASE_PATH`; rejects non-allowlisted keys; supports reviewed database settings through `database_env`. |
 | Error types for startup and shutdown | `laravel-rust-desktop` | `DesktopError::{Io, Startup, Runtime}`, `ShutdownError::{Server, Unconfirmed}`, unconfirmed-handle retention. |
 
 ### 3.2 Out of scope for v0.1.0 (deferred)
@@ -136,34 +137,35 @@ The package's public API (`DesktopConfig`, `DesktopServer`, `ServerHandle`, `wai
 
 ## 5. Application construction and boot sequence
 
-The package lifecycle is the same in both supported application startup patterns: bind the loopback listener, construct and boot Laravel Rust, initialize logging, build the router, spawn the server, and wait for readiness before loading the WebView. What differs is **when the application resolves its data directory and constructs `DesktopConfig` relative to Tauri setup**.
+The package lifecycle is the same in both supported application startup patterns: resolve/prepare the Laravel runtime root and per-user data directory, bind the loopback listener, construct and boot Laravel Rust with explicit `APP_BASE_PATH`, initialize logging, build the router, spawn the server, and wait for readiness before loading the WebView. What differs is **when the application resolves those paths and constructs `DesktopConfig` relative to Tauri setup**.
 
 ### 5.1 Pre-start path resolution (default documented sequence)
 
 Use this pattern when the application can resolve its platform-appropriate per-user application-data directory before creating the Tauri application (for example, through a platform path provider):
 
-1. **Resolve persistent storage (application-owned).** Resolve and create the stable per-user application-data directory with appropriate permissions. If using SQLite, construct an absolute SQLite file URL under that directory and place it in `DesktopConfig::database_env`. Never use a relative path such as `storage/app.sqlite` as a production desktop default; the process working directory is not stable across launch methods or platforms.
-2. **Construct configuration.** Create `DesktopConfig` with application metadata and the resolved database URL. The package validates `extra_env` (`APP_NAME` only) and `database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed allowlists. Any other key returns `DesktopError::Startup` before boot.
-3. **Start and boot the backend.** Call `DesktopServer::new(config).start()`. Internally, the package binds `127.0.0.1:0`, derives `APP_URL`/origin, builds an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted settings. It then calls `ApplicationBuilder::try_create()` and `application.boot().await`. Fixed package values and `APP_URL` cannot be overridden. Database settings may contain credentials and must never be logged (M12).
-4. **Initialize logging.** The package calls `application.init_logging()`. The returned `LogGuard` is held for the entire backend lifetime. If a subscriber is already installed (`AlreadyInstalled`), logging degrades gracefully to the existing subscriber rather than failing startup.
-5. **Build and serve the router.** `application.into_router()` produces the `axum::Router` (including kernel layers: tracing, `RequestId`, health fast-path, body-limit disabling). The listener is adapted to `tokio::net::TcpListener`; move the `LogGuard` into the future that runs `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)` on `tauri::async_runtime`. The task owns the guard for its full lifetime. `ServerHandle` owns the task `JoinHandle`, shutdown sender, and abort handle.
-6. **Wait for readiness.** Poll `GET <origin>/up` over raw TCP until status 200 or timeout. On timeout the server remains running; the caller must explicitly shut it down and retain any `ShutdownError::Unconfirmed` handle.
-7. **Create Tauri and the WebView.** Build/run the Tauri application. In Tauri `setup`, create a WebView window with `WebviewUrl::External(origin)`, restrict `on_navigation` to the exact origin, and deny new windows. These are application-owned mandatory controls (§3.3, §9).
+1. **Resolve the Laravel runtime root (application-owned).** Resolve or prepare an absolute application root containing `public/`, `resources/`, and `storage/`; ensure `storage/` is writable. A packaged Tauri resource directory may be read-only, so the application must provision a writable runtime tree when necessary. Pass this path as `DesktopConfig::app_base_path`; the package does not copy or provision assets.
+2. **Resolve persistent storage (application-owned).** Resolve and create the stable per-user application-data directory with appropriate permissions. If using SQLite, construct an absolute SQLite file URL under that directory and place it in `DesktopConfig::database_env`. Never use a relative path such as `storage/app.sqlite` as a production desktop default; the process working directory is not stable across launch methods or platforms.
+3. **Construct configuration.** Create `DesktopConfig` with `app_base_path`, application metadata, and the resolved database URL. The package validates `app_base_path`, `extra_env` (`APP_NAME` only), and `database_env` (`DB_CONNECTION`, `DATABASE_URL`, `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`) against their reviewed constraints. Any invalid path or key returns `DesktopError::Startup` before Laravel boots.
+4. **Start and boot the backend.** Call `DesktopServer::new(config).start()`. The package enforces its process-wide single-start gate, binds `127.0.0.1:0`, derives `APP_URL`/origin, validates/canonicalizes `app_base_path`, sets `APP_BASE_PATH` to that absolute path, and builds an isolated `Env` (no ambient `.env`/host variables) with `APP_ENV=production`, `APP_DEBUG=false`, a freshly generated `APP_KEY`, in-memory cache/session/queue, `LOG_CHANNEL=stderr`, and the allowlisted settings. It then calls `ApplicationBuilder::try_create()` and `application.boot().await`. Fixed package values, `APP_BASE_PATH`, and `APP_URL` cannot be overridden. Database settings may contain credentials and must never be logged (M12).
+5. **Initialize logging.** The package calls `application.init_logging()`. If it receives a `LogGuard`, that guard is moved into the server task. If `AlreadyInstalled` is returned, the application/component that installed the existing process-global subscriber must retain its own guard for the process lifetime; the package cannot own that guard.
+6. **Build and serve the router.** `application.into_router()` produces the `axum::Router` (including kernel layers: tracing, `RequestId`, health fast-path, body-limit disabling). The listener is adapted to `tokio::net::TcpListener`; move any package-created `LogGuard` into the future that runs `axum::serve(listener, router).with_graceful_shutdown(shutdown_rx)` on `tauri::async_runtime`. The task owns the guard for its full lifetime. `ServerHandle` owns the task `JoinHandle`, shutdown sender, and abort handle.
+7. **Wait for readiness.** Poll `GET <origin>/up` over raw TCP until status 200 or timeout. On timeout the server remains running; the caller must explicitly shut it down and retain any `ShutdownError::Unconfirmed` handle.
+8. **Create Tauri and the WebView.** Build/run the Tauri application. In Tauri `setup`, create a WebView window with `WebviewUrl::External(origin)`, restrict `on_navigation` to the exact origin, and deny new windows. These are application-owned mandatory controls (§3.3, §9).
 
 ### 5.2 Tauri setup path resolution (when using `AppHandle::path()`)
 
 Some applications choose to resolve the application-data directory through Tauri's `AppHandle::path()` API. Since an `AppHandle` is only available after Tauri setup begins, those applications **must not** follow the pre-start ordering above. Their sequence is:
 
 1. Build the Tauri application first, with a setup callback that owns the startup operation.
-2. Inside `setup`, use the supplied `AppHandle` path resolver to obtain the per-user application-data directory; create it with appropriate permissions.
-3. Construct `DesktopConfig` there. For SQLite, supply an absolute file URL under that directory through `database_env`. Validate the URL syntax against the selected Laravel Rust SQLite parser on every supported OS.
+2. Inside `setup`, use the supplied `AppHandle` path resolver to obtain/prepare the Laravel runtime root and the per-user application-data directory separately; ensure the runtime root contains `public/`, `resources/`, and writable `storage/`, creating a writable runtime tree if the packaged resource directory is read-only.
+3. Construct `DesktopConfig` with the absolute runtime-root path in `app_base_path`. For SQLite, supply a separate absolute file URL under the per-user application-data directory through `database_env`. Validate the URL syntax against the selected Laravel Rust SQLite parser on every supported OS.
 4. Use `tauri::async_runtime::block_on` inside setup to call `DesktopServer::new(config).start()`, then `block_on(wait_for_ready(server.origin(), timeout))`. If readiness fails, explicitly shut down the server; do not drop the handle or discard an `Unconfirmed` result.
 5. Only after readiness succeeds, create the WebView with the exact server origin and mandatory navigation/popup guards.
 6. Retain the `ServerHandle` in application-owned state that outlives the setup callback (for example, state shared with the code after `run_return`). When the Tauri event loop exits, take the handle and perform the bounded shutdown sequence in §10–§11.
 
 These are **alternative application startup flows**: use pre-start resolution when the application can obtain its data directory before Tauri setup; use setup-time resolution when it depends on `AppHandle::path()`. Do not mix the orderings. In both cases the application—not the package—chooses the database location, creates the directory, and owns migrations/backups. The package does not create, migrate, back up, or choose the location of the database file.
 
-The POC proves the server lifecycle using pre-start setup and demonstrates the WebView controls application-side. It does not prove the Tauri `AppHandle::path()` startup variant; that variant is an integration pattern to validate in the implementation and platform test matrix. Logging guard retention is covered by POC tests; the degraded `AlreadyInstalled` path is documented but not production-hardened.
+The POC proves the server lifecycle using pre-start setup and demonstrates the WebView controls application-side. It does not prove the Tauri `AppHandle::path()` startup variant; that variant is an integration pattern to validate in the implementation and platform test matrix. POC tests prove that its handle retains `LogGuard` while the handle is retained; they do not prove task-owned guard retention after handle drop or cancellation-on-drop. Those proposed behaviors require dedicated production tests. An externally installed subscriber remains the responsibility of its installer.
 
 ---
 
@@ -180,8 +182,9 @@ The POC proves the server lifecycle using pre-start setup and demonstrates the W
 
 ## 7. `APP_URL` configuration
 
+- `APP_BASE_PATH` is set to the canonical absolute `DesktopConfig::app_base_path` **before** `try_create()`. This path must identify a prepared Laravel runtime root containing `public/`, `resources/`, and writable `storage/`; the package must not fall back to `.` or the process working directory.
 - `APP_URL` is set to the bound loopback base URL (`http://127.0.0.1:<port>`) **before** `try_create()`, so Laravel's URL generation, redirect logic, and health-check origin all use the dynamic port.
-- The environment is isolated from ambient variables and `.env` files to prevent accidental changes to the security posture (the POC does this via `Env::from_iter` + `replace_env`). `extra_env` is allowlist-only (`APP_NAME`); `database_env` is allowlist-only (reviewed Laravel Rust database connection keys). Any other key is rejected, so neither input can override fixed security/lifecycle configuration. Database settings are applied to the isolated environment before `try_create()`; database credentials are secrets and must never be logged (M12).
+- The environment is isolated from ambient variables and `.env` files to prevent accidental changes to the security posture (the POC does this via `Env::from_iter` + `replace_env`). `APP_BASE_PATH` is a fixed package value derived from the required absolute `app_base_path`; it cannot be overridden. `extra_env` is allowlist-only (`APP_NAME`); `database_env` is allowlist-only (reviewed Laravel Rust database connection keys). Any other key is rejected, so neither input can override fixed security/lifecycle configuration. Database settings are applied to the isolated environment before `try_create()`; database credentials are secrets and must never be logged (M12).
 - `APP_ENV=production`, `APP_DEBUG=false` are fixed by the package for v0.1.0; overrides are deferred to a future version.
 
 ---
@@ -213,7 +216,8 @@ The POC demonstrates these controls application-side; they are not capabilities 
 ## 10. Server task ownership and runtime responsibilities
 
 - **Single runtime:** no `#[tokio::main]`. Startup and final shutdown use `tauri::async_runtime::block_on`; the server task uses `tauri::async_runtime::spawn`. Tauri owns the global multi-thread Tokio runtime. The package does **not** create a second Tokio runtime.
-- **Ownership:** `ServerHandle` owns the server task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. The server task owns the `LogGuard`; it cannot be dropped merely because the public handle is dropped. `shutdown(self)` provides observable bounded graceful shutdown.
+- **Single start per process:** the package acquires a process-wide one-shot gate immediately before logging initialization. It never releases that gate, including after shutdown or a later startup error. A second `DesktopServer::start()` attempt in the same process is rejected; a fresh process is required. This avoids multiple server handles competing over Laravel Rust's process-global tracing subscriber and `LogGuard` lifetime. Separate desktop processes remain independent.
+- **Ownership:** `ServerHandle` owns the server task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. A `LogGuard` created by this package is moved into the server task; an `AlreadyInstalled` subscriber is externally owned and its installer must retain its own guard. The proposed task-owned guard and `Drop` cancellation behavior differ from the POC and require implementation tests. `shutdown(self)` provides observable bounded graceful shutdown.
 - **Tauri owns exit:** `app.run_return()` runs the event loop. On window close, `app_handle.exit`, or error, the event loop exits and the package calls `block_on(server.shutdown())`. Blocking here is safe because the event loop has already exited.
 - **Drop policy:** `ServerHandle` implements `Drop`. If the caller drops a live handle without first confirming shutdown, `Drop` requests task cancellation through its `AbortHandle`. `Drop` cannot await task termination or report success. The task owns `LogGuard`, so the guard remains alive until the task future is actually destroyed. A non-yielding task may not observe cancellation until it yields; process termination is the only hard cutoff. Normal application exit must still call and inspect `shutdown()`.
 
@@ -284,6 +288,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 | Configuration | Owner | Mechanism | v0.1.0 status |
 |---------------|-------|-----------|---------------|
 | Bind address / port | Package | `127.0.0.1:0` fixed; non-loopback rejected | Implemented (POC pattern) |
+| `APP_BASE_PATH` | Application supplies path; package validates and applies it | Required absolute prepared Laravel runtime root; canonicalized and set before `try_create()` | Proposed; not proven by POC |
 | `APP_URL` | Package | Derived from bound port, set before `try_create()` | Implemented (POC pattern) |
 | `APP_ENV`, `APP_DEBUG` | Package (fixed) | `production`/`false`; overrides deferred to v0.1.0+ | Fixed (v0.1.0) |
 | `APP_KEY` | Package (fresh per instance) | `Encrypter::generate_key` | Implemented (POC pattern) — persistent encryption-dependent state unsupported across launches; no cross-launch key persistence |
@@ -310,9 +315,11 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - `axum::serve` + `with_graceful_shutdown` on Tauri's runtime.
 - `GET /up` readiness polling with timeout.
 - Two-phase bounded graceful shutdown with unconfirmed-handle retention.
-- `LogGuard` held for backend lifetime; degraded `AlreadyInstalled` path.
+- One `DesktopServer::start()` attempt per process to avoid conflicting process-global logging lifetimes.
+- `LogGuard` created by the package is held by the server task; if a subscriber is already installed, its external owner retains its own guard.
 - Isolated environment; allowlisted `extra_env` (`APP_NAME` only); reviewed `database_env` allowlist for configuring Laravel Rust's default database connection; fresh `APP_KEY` per instance (persistent encryption-dependent state unsupported across launches; ordinary unencrypted persistent storage can be configured through `database_env`); no ambient `.env` leakage.
 - Error types for startup/shutdown; `ServerHandle` self-consuming `shutdown()`.
+- Required absolute `app_base_path`, validated and applied as `APP_BASE_PATH` before Laravel boot.
 
 **Not provided by the package (application-owned):** WebView creation, `on_navigation`/`on_new_window` guards, Tauri configuration/hardening, CSP headers, and application authentication/CSRF middleware. These are mandatory application integration requirements (§3.3, §9); using `DesktopServer` alone does not enforce them.
 
@@ -371,9 +378,9 @@ sequenceDiagram
     participant WV as WebView
 
     note over APP,PKG: Pre-start path-resolution pattern shown. For AppHandle::path(), build Tauri first and perform backend startup inside setup before creating the WebView (see §5.2).
-    APP->>APP: 0. Resolve/create per-user data directory; construct DesktopConfig
+    APP->>APP: 0. Resolve/prepare Laravel runtime root + per-user data directory; construct DesktopConfig
     PKG->>PKG: 1. Bind listener internally on 127.0.0.1:0
-    PKG->>PKG: 2. Validate allowlists; build isolated Env; APP_URL=http://127.0.0.1:<port>
+    PKG->>PKG: 2. Validate app_base_path + allowlists; set APP_BASE_PATH; APP_URL=http://127.0.0.1:<port>
     PKG->>LR: 3. ApplicationBuilder::try_create()
     PKG->>LR: 4. application.boot()
     PKG->>LR: 5. application.init_logging() -> LogGuard (retained)
@@ -411,7 +418,7 @@ These are design decisions that v0.1.0 does **not** implement. They are recorded
 1. **Authentication:** What mechanism authenticates local callers to the loopback HTTP API? Loopback binding does not authenticate local processes (see `docs/security.md`). Requirements only; no implementation proposed.
 2. **Configuration overrides:** Should applications be able to override `APP_ENV`, `APP_DEBUG`, or `LOG_LEVEL`, or extend the reviewed `extra_env`/`database_env` allowlists, without breaking the isolated-environment guarantee? v0.1.0 keeps these fixed/allowlisted.
 3. **Cross-platform verification:** WebView2 (Windows) and WKWebView (macOS) readiness and navigation behavior are untested; Linux/WebKitGTK is the only verified platform.
-4. **Multiple server instances:** Can two desktop apps bind loopback ephemeral ports simultaneously? (Yes, ephemeral ports differ; `APP_URL` differs per instance — no conflict expected, but untested.)
+4. **Multiple server instances:** Not supported in v0.1.0 within one process: the process-wide start gate rejects concurrent and subsequent starts, including after shutdown. Separate desktop processes can bind independent ephemeral ports. Revisit in a later version only with process-scoped logging ownership and lifecycle tests.
 5. **Readiness timeout default:** Is 10s (POC) appropriate for all platforms, or should it be configurable?
 6. **Shutdown timeout default:** Is `2 × 5s` worst-case acceptable for desktop exit UX?
 7. **Framework API request:** Should the project request a public `serve_with_shutdown(listener, shutdown)` equivalent from Laravel Rust to close the lifecycle gaps (§11, §13)?
