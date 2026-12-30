@@ -137,7 +137,12 @@ The package's public API (`DesktopConfig`, `DesktopServer`, `ServerHandle`, `wai
 
 ## 5. Application construction and boot sequence
 
-The package lifecycle is the same in both supported application startup patterns: resolve/prepare the Laravel runtime root and per-user data directory, bind the loopback listener, construct and boot Laravel Rust with explicit `APP_BASE_PATH`, initialize logging, build the router, spawn the server, and wait for readiness before loading the WebView. What differs is **when the application resolves those paths and constructs `DesktopConfig` relative to Tauri setup**.
+Once the application has prepared its paths and `DesktopConfig`, the backend sequence is the same in both patterns: validate configuration, bind the loopback listener, construct and boot Laravel Rust with explicit `APP_BASE_PATH`, initialize logging, build the router, spawn the server, and wait for readiness before loading the WebView. The ordering relative to Tauri is deliberately different:
+
+- **Pre-start pattern (§5.1):** resolve the runtime root and per-user data directory, start the backend, wait for readiness, then build/run Tauri and create the WebView.
+- **Tauri setup pattern (§5.2):** build the Tauri application first; inside `setup`, resolve the runtime root and per-user data directory, start the backend, wait for readiness, and only then create the WebView.
+
+These are alternatives. Do not combine them or try to use `AppHandle::path()` before Tauri setup.
 
 ### 5.1 Pre-start path resolution (default documented sequence)
 
