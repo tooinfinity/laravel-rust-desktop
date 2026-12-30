@@ -219,7 +219,7 @@ The POC demonstrates these controls application-side; they are not capabilities 
 - **Single start per process:** after validating the configuration, the package acquires a process-wide one-shot gate before listener binding or Laravel boot. It never releases that gate, including after a later startup error or shutdown. A second valid `DesktopServer::start()` attempt in the same process is rejected; a fresh process is required. This avoids multiple server handles competing over Laravel Rust's process-global tracing subscriber and `LogGuard` lifetime. Separate desktop processes remain independent.
 - **Ownership:** `ServerHandle` owns the server task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. A `LogGuard` created by this package is moved into the server task; an `AlreadyInstalled` subscriber is externally owned and its installer must retain its own guard. The proposed task-owned guard and `Drop` cancellation behavior differ from the POC and require implementation tests. `shutdown(self)` provides observable bounded graceful shutdown.
 - **Tauri owns exit:** `app.run_return()` runs the event loop. On window close, `app_handle.exit`, or error, the event loop exits and the package calls `block_on(server.shutdown())`. Blocking here is safe because the event loop has already exited.
-- **Drop policy:** `ServerHandle` implements `Drop`. If the caller drops a live handle without first confirming shutdown, `Drop` requests task cancellation through its `AbortHandle`. `Drop` cannot await task termination or report success. The task owns `LogGuard`, so the guard remains alive until the task future is actually destroyed. A non-yielding task may not observe cancellation until it yields; process termination is the only hard cutoff. Normal application exit must still call and inspect `shutdown()`.
+- **Drop policy:** `ServerHandle` implements `Drop`. If the caller drops a live handle without first confirming shutdown, `Drop` requests task cancellation through its `AbortHandle`. `Drop` cannot await task termination or report success. Any `LogGuard` created by the package is task-owned, so it remains alive until the task future is actually destroyed. A non-yielding task may not observe cancellation until it yields; process termination is the only hard cutoff. Normal application exit must still call and inspect `shutdown()`.
 
 ---
 
@@ -234,7 +234,7 @@ The POC demonstrates these controls application-side; they are not capabilities 
 
 ### 11.2 Termination outcomes
 
-| Outcome | Handle consumed? | LogGuard dropped? | Caller action |
+| Outcome | Handle consumed? | Package-created LogGuard dropped? | Caller action |
 |---------|------------------|-------------------|---------------|
 | Clean drain within deadline | Yes | Yes, when the task exits | None. |
 | Server error within deadline | Yes | Yes, when the task exits | Handle/report `DesktopError::Runtime` via `ShutdownError::Server`. |
@@ -253,7 +253,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 ### 11.4 Failure handling
 
 - Startup failure (`try_create`, `boot`, `init_logging`, environment validation) returns `DesktopError::Startup`; listener binding/I/O failures return `DesktopError::Io`; any owned resources are cleaned up before returning. No `ServerHandle` is returned and nothing is left running.
-- **Readiness timeout leaves the server running.** The caller should explicitly call `ServerHandle::shutdown()` to obtain a bounded, observable result. Dropping the handle is a safety fallback: its `Drop` implementation requests cancellation, while the task retains its own `LogGuard` until it exits. Required sequence after `wait_for_ready` returns an error:
+- **Readiness timeout leaves the server running.** The caller should explicitly call `ServerHandle::shutdown()` to obtain a bounded, observable result. Dropping the handle is a safety fallback: its `Drop` implementation requests cancellation, while any package-created `LogGuard` remains task-owned until the task exits. Required sequence after `wait_for_ready` returns an error:
   ```rust
   match server.shutdown().await {
       Ok(()) => {}
@@ -279,7 +279,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
   }
   return Err(error.into());
   ```
-- Shutdown that cannot confirm termination returns `ShutdownError::Unconfirmed` with the still-owned `ServerHandle`. Dropping that handle requests cancellation; it does not synchronously confirm task termination. Because the task owns `LogGuard`, logging remains installed until the task actually exits. Process exit is the hard cutoff for a task that never yields.
+- Shutdown that cannot confirm termination returns `ShutdownError::Unconfirmed` with the still-owned `ServerHandle`. Dropping that handle requests cancellation; it does not synchronously confirm task termination. Any package-created `LogGuard` remains task-owned until the task actually exits. Process exit is the hard cutoff for a task that never yields.
 
 ---
 
@@ -315,7 +315,7 @@ These are deferred capabilities (§13). The package must not claim it performs t
 - `axum::serve` + `with_graceful_shutdown` on Tauri's runtime.
 - `GET /up` readiness polling with timeout.
 - Two-phase bounded graceful shutdown with unconfirmed-handle retention.
-- One `DesktopServer::start()` attempt per process to avoid conflicting process-global logging lifetimes.
+- One validated `DesktopServer::start()` attempt per process to avoid conflicting process-global logging lifetimes.
 - `LogGuard` created by the package is held by the server task; if a subscriber is already installed, its external owner retains its own guard.
 - Isolated environment; allowlisted `extra_env` (`APP_NAME` only); reviewed `database_env` allowlist for configuring Laravel Rust's default database connection; fresh `APP_KEY` per instance (persistent encryption-dependent state unsupported across launches; ordinary unencrypted persistent storage can be configured through `database_env`); no ambient `.env` leakage.
 - Error types for startup/shutdown; `ServerHandle` self-consuming `shutdown()`.
@@ -418,7 +418,7 @@ These are design decisions that v0.1.0 does **not** implement. They are recorded
 1. **Authentication:** What mechanism authenticates local callers to the loopback HTTP API? Loopback binding does not authenticate local processes (see `docs/security.md`). Requirements only; no implementation proposed.
 2. **Configuration overrides:** Should applications be able to override `APP_ENV`, `APP_DEBUG`, or `LOG_LEVEL`, or extend the reviewed `extra_env`/`database_env` allowlists, without breaking the isolated-environment guarantee? v0.1.0 keeps these fixed/allowlisted.
 3. **Cross-platform verification:** WebView2 (Windows) and WKWebView (macOS) readiness and navigation behavior are untested; Linux/WebKitGTK is the only verified platform.
-4. **Multiple server instances:** Not supported in v0.1.0 within one process: the process-wide start gate rejects concurrent and subsequent starts, including after shutdown. Separate desktop processes can bind independent ephemeral ports. Revisit in a later version only with process-scoped logging ownership and lifecycle tests.
+4. **Multiple server instances:** Not supported in v0.1.0 within one process: after configuration validation, the process-wide start gate rejects concurrent and subsequent valid starts, including after shutdown. Separate desktop processes can bind independent ephemeral ports. Revisit in a later version only with process-scoped logging ownership and lifecycle tests.
 5. **Readiness timeout default:** Is 10s (POC) appropriate for all platforms, or should it be configurable?
 6. **Shutdown timeout default:** Is `2 × 5s` worst-case acceptable for desktop exit UX?
 7. **Framework API request:** Should the project request a public `serve_with_shutdown(listener, shutdown)` equivalent from Laravel Rust to close the lifecycle gaps (§11, §13)?
