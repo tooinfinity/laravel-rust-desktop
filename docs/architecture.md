@@ -216,7 +216,7 @@ The POC demonstrates these controls application-side; they are not capabilities 
 ## 10. Server task ownership and runtime responsibilities
 
 - **Single runtime:** no `#[tokio::main]`. Startup and final shutdown use `tauri::async_runtime::block_on`; the server task uses `tauri::async_runtime::spawn`. Tauri owns the global multi-thread Tokio runtime. The package does **not** create a second Tokio runtime.
-- **Single start per process:** the package acquires a process-wide one-shot gate immediately before logging initialization. It never releases that gate, including after shutdown or a later startup error. A second `DesktopServer::start()` attempt in the same process is rejected; a fresh process is required. This avoids multiple server handles competing over Laravel Rust's process-global tracing subscriber and `LogGuard` lifetime. Separate desktop processes remain independent.
+- **Single start per process:** after validating the configuration, the package acquires a process-wide one-shot gate before listener binding or Laravel boot. It never releases that gate, including after a later startup error or shutdown. A second valid `DesktopServer::start()` attempt in the same process is rejected; a fresh process is required. This avoids multiple server handles competing over Laravel Rust's process-global tracing subscriber and `LogGuard` lifetime. Separate desktop processes remain independent.
 - **Ownership:** `ServerHandle` owns the server task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. A `LogGuard` created by this package is moved into the server task; an `AlreadyInstalled` subscriber is externally owned and its installer must retain its own guard. The proposed task-owned guard and `Drop` cancellation behavior differ from the POC and require implementation tests. `shutdown(self)` provides observable bounded graceful shutdown.
 - **Tauri owns exit:** `app.run_return()` runs the event loop. On window close, `app_handle.exit`, or error, the event loop exits and the package calls `block_on(server.shutdown())`. Blocking here is safe because the event loop has already exited.
 - **Drop policy:** `ServerHandle` implements `Drop`. If the caller drops a live handle without first confirming shutdown, `Drop` requests task cancellation through its `AbortHandle`. `Drop` cannot await task termination or report success. The task owns `LogGuard`, so the guard remains alive until the task future is actually destroyed. A non-yielding task may not observe cancellation until it yields; process termination is the only hard cutoff. Normal application exit must still call and inspect `shutdown()`.
@@ -383,7 +383,7 @@ sequenceDiagram
     PKG->>PKG: 2. Bind listener on 127.0.0.1:0; set APP_BASE_PATH and APP_URL
     PKG->>LR: 3. ApplicationBuilder::try_create()
     PKG->>LR: 4. application.boot()
-    PKG->>LR: 5. process-wide start gate; init_logging() -> optional LogGuard
+    PKG->>LR: 5. application.init_logging() -> optional LogGuard
     PKG->>LR: 6. application.into_router() -> Axum Router
     PKG->>TAU: 7. spawn axum::serve(listener, router).with_graceful_shutdown()
     PKG->>PKG: 8. wait_for_ready() polls GET /up until 200
