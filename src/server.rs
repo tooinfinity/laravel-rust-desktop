@@ -427,6 +427,8 @@ fn readiness_addr(origin: &Url) -> io::Result<SocketAddr> {
     Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
+const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
+
 async fn probe_ready(addr: SocketAddr, origin: &Url) -> io::Result<()> {
     let host = origin
         .host_str()
@@ -440,11 +442,41 @@ async fn probe_ready(addr: SocketAddr, origin: &Url) -> io::Result<()> {
     AsyncWriteExt::flush(&mut stream).await?;
 
     let mut response = Vec::new();
-    stream.take(16 * 1024).read_to_end(&mut response).await?;
-    if status_is_ok(&response) {
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before complete HTTP response headers",
+            ));
+        }
+        response.extend_from_slice(&chunk[..read]);
+
+        if let Some(offset) = response.windows(4).position(|window| window == b"\r\n\r\n") {
+            let header_end = offset + 4;
+            if header_end > MAX_RESPONSE_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response headers exceed maximum size",
+                ));
+            }
+            break header_end;
+        }
+
+        if response.len() > MAX_RESPONSE_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceed maximum size",
+            ));
+        }
+    };
+
+    let headers = &response[..header_end];
+    if status_is_ok(headers) {
         Ok(())
     } else {
-        let status_line = response
+        let status_line = headers
             .split(|byte| *byte == b'\n')
             .next()
             .unwrap_or_default();

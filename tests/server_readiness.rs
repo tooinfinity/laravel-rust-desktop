@@ -71,6 +71,35 @@ fn readiness_times_out_when_server_never_answers() {
 }
 
 #[test]
+fn readiness_succeeds_from_headers_while_connection_stays_open() {
+    tauri::async_runtime::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let origin = Url::parse(&format!("http://{addr}")).expect("origin");
+
+        // Send complete HTTP 200 headers, then keep the connection open
+        // without sending the body or closing.
+        let holder = tauri::async_runtime::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+                )
+                .await;
+                let _ = AsyncWriteExt::flush(&mut stream).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+
+        wait_for_ready(&origin, Duration::from_millis(500))
+            .await
+            .expect("complete HTTP 200 headers should establish readiness");
+
+        holder.abort();
+    });
+}
+
+#[test]
 fn readiness_fails_on_non_200_response() {
     tauri::async_runtime::block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

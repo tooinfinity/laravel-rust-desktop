@@ -86,25 +86,25 @@ Likewise, **WebView navigation restrictions do not authenticate local processes 
 
 ### 4.4 Mitigations
 
-> **Status key:** `Proven in POC` = demonstrated by the feasibility POC (`poc/`), **not** implemented in `laravel-rust-desktop`; `Proposed` = part of this v0.1.0 design, not yet implemented; `Requirement` = must be implemented by the application or a future version; `Deferred` = intentionally out of scope for v0.1.0. None of the controls below are guarantees of the released package until production implementation and tests demonstrate them.
+> **Status key:** `Implemented and tested` = implemented in `laravel-rust-desktop` and covered by package tests; `Application-owned` = required Tauri/framework/application integration, not provided or enforced by the package API; `Requirement` = must be implemented by the application or a future version, unresolved in v0.1.0; `Deferred` = intentionally out of scope or not yet implemented for v0.1.0; `Proven in POC` notes validation in the feasibility POC (`poc/`), which does not by itself make a control a package guarantee. Only controls marked `Implemented and tested` are package guarantees.
 
 | # | Mitigation | Status |
 |---|------------|--------|
-| M1 | Bind `127.0.0.1` only; reject non-loopback (`InvalidInput`) | Proven in POC; proposed for production |
-| M2 | Ephemeral dynamic port (`:0`); no fixed/reserved port | Proven in POC; proposed for production |
-| M3 | Reject address-in-use conflicts; bind before Laravel configures | Proven in POC; proposed for production |
-| M4 | WebView navigation restricted to exact loopback origin | Proven in POC (application-side); mandatory application integration — not package-enforced |
-| M5 | Deny new WebView windows/popups | Proven in POC (application-side); mandatory application integration — not package-enforced |
-| M6 | `withGlobalTauri: false`; no Tauri capabilities; IPC default deny | Proven in POC (application Tauri config); mandatory application integration — not package-enforced |
-| M7 | CSP `default-src 'self'`; `no-store`; `object-src 'none'`; `base-uri 'none'`; `frame-ancestors 'none'` | Proven in POC (application route, index page); mandatory application integration — not package-enforced |
-| M8 | Laravel Rust `TrustHosts` rejects forged `Host` headers with `400` | Proven in POC (framework behavior); application/framework configuration |
-| M9 | Isolated environment; fresh `APP_KEY` per instance; no `.env` leakage | Proven in POC; proposed for production |
-| M10 | Short-lived server: bind at startup, shutdown on Tauri exit | Implemented |
-| M11 | Application-level authentication on mutating routes | Requirement — application responsibility, not provided by package |
-| M12 | Sanitized logging / error messages (no `APP_KEY`, database credentials, or stack traces) | Requirement — not implemented |
-| M13 | Unix-domain socket binding (future, if framework supports) | Deferred — Laravel Rust 0.6.0 is TCP-only |
-| M14 | CSRF tokens on cookie/session-authenticated mutating routes; `Origin`/`Referer` validation and `SameSite` cookies as complementary defenses | Requirement — application responsibility, not provided by package |
-| M15 | Narrow reviewed `extra_env` (`APP_NAME` only) and `database_env` (Laravel Rust database keys only) allowlists; fixed security/lifecycle configuration cannot be overridden; DB credentials kept in memory and never logged | Proposed for production |
+| M1 | Bind `127.0.0.1` only; reject non-loopback (`InvalidInput`) | Implemented and tested |
+| M2 | Ephemeral dynamic port (`:0`); no fixed/reserved port | Implemented and tested |
+| M3 | Reject address-in-use conflicts; bind before Laravel configures | Implemented and tested |
+| M4 | WebView navigation restricted to exact loopback origin | Application-owned — mandatory Tauri integration, not package-enforced (proven in POC application-side) |
+| M5 | Deny new WebView windows/popups | Application-owned — mandatory Tauri integration, not package-enforced (proven in POC application-side) |
+| M6 | `withGlobalTauri: false`; no Tauri capabilities; IPC default deny | Application-owned — mandatory Tauri configuration, not package-enforced (proven in POC) |
+| M7 | CSP `default-src 'self'`; `no-store`; `object-src 'none'`; `base-uri 'none'`; `frame-ancestors 'none'` | Application-owned — application route/index page, not package-enforced (proven in POC) |
+| M8 | Laravel Rust `TrustHosts` rejects forged `Host` headers with `400` | Framework/application configuration, not package-enforced (proven in POC framework behavior) |
+| M9 | Isolated environment; fresh `APP_KEY` per instance; no `.env` leakage | Implemented and tested |
+| M10 | Short-lived server: bind at startup, shutdown on Tauri exit | Implemented and tested; the application must call `ServerHandle::shutdown()` on exit |
+| M11 | Application-level authentication on mutating routes | Requirement — application responsibility, not provided by package (unresolved) |
+| M12 | Sanitized logging / error messages (no `APP_KEY`, database credentials, or stack traces) | Deferred — not implemented (configuration validation redacts values; framework-derived logs and startup errors are not fully sanitized) |
+| M13 | Unix-domain socket binding (future, if framework supports) | Deferred — out of scope for v0.1.0; Laravel Rust 0.6.0 is TCP-only |
+| M14 | CSRF tokens on cookie/session-authenticated mutating routes; `Origin`/`Referer` validation and `SameSite` cookies as complementary defenses | Requirement — application responsibility, not provided by package (unresolved) |
+| M15 | Narrow reviewed `extra_env` (`APP_NAME` only) and `database_env` (Laravel Rust database keys only) allowlists; fixed security/lifecycle configuration cannot be overridden; DB credentials kept in memory and never logged | Implemented and tested for allowlists, fixed precedence, and `DesktopConfig` `Debug`/validation redaction; end-to-end log sanitization depends on M12 (deferred) |
 
 ### 4.5 Known residual risks
 
@@ -261,16 +261,15 @@ None of the above is implemented or specified beyond these requirements. Do not 
 
 ---
 
-## 7. Summary of proposed controls vs. assumptions
+## 7. Summary of implemented controls, application requirements, and unresolved risks
 
-| Proposed v0.1.0 controls (not yet implemented) | Assumed / accepted risk | Not provided (unresolved) |
-|-------------------------------|-------------------------|---------------------------|
-| Loopback-only bind; no direct remote network reachability | Local processes can reach the port; browser-mediated remote requests can reach it (R7) | Transport-level caller authentication |
-| Exact-origin WebView navigation (application-owned) | Compromised WebView is same-origin | WebView login/session/token flow |
-| Popup denial; IPC default deny (application-owned Tauri config) | Local log readers (stderr) | CSRF tokens on cookie/session-authenticated mutating routes |
-| Dynamic ephemeral port | Port is discoverable locally | Concrete auth mechanism |
-| Isolated env; reviewed `extra_env`/`database_env` allowlists; fresh `APP_KEY` per instance | Unencrypted loopback payloads; DB credential leakage via logs until M12 (R8) | Unix-domain socket binding |
+| Category | Controls / requirements | Boundary and residual risk |
+|----------|-------------------------|----------------------------|
+| Implemented and tested package controls | Loopback-only bind (M1); dynamic ephemeral port (M2); fail on address-in-use and bind before Laravel configures (M3); isolated environment with fresh `APP_KEY` (M9); one-shot server lifecycle and bounded graceful shutdown (M10); reviewed `extra_env`/`database_env` allowlists with fixed precedence and configuration redaction (M15). | Package guarantees cover server lifecycle, fixed configuration, and the reviewed allowlists only. Loopback does not authenticate local processes; browser-mediated requests (R7) and local stderr readers (R4) remain. M15's end-to-end log sanitization depends on M12 and is not claimed. |
+| Application-owned integration requirements | Exact-origin WebView navigation (M4); popup denial (M5); Tauri IPC configuration (M6); CSP headers (M7); authentication on mutating routes (M11); CSRF tokens on cookie/session-authenticated mutating routes (M14); calling `ServerHandle::shutdown()` on normal exit. | Not provided or enforced by the package API; omitting them leaves the WebView or mutating routes exposed. `TrustHosts` (M8) is framework/application configuration, not a package control. |
+| Deferred / unresolved | Sanitized logging and error messages (M12); concrete authentication mechanism; WebView login/session/token flow; Unix-domain socket binding (M13, out of scope for v0.1.0). | M12 is **not implemented**: configuration validation redacts rejected values, but framework-derived startup and log output is not fully sanitized (R4, R8). Authentication and CSRF remain unresolved application responsibilities. |
+| Assumed / accepted risks | Local processes can reach the port (R1); compromised WebView is same-origin (R5); no forced shutdown cutoff below framework level (R6); unencrypted loopback payloads (R3); local log readers can read stderr (R4). | Accepted for v0.1.0 per §4.5; any stronger boundary requires application-level authentication and/or framework support that does not yet exist. |
 
-**Ownership note:** M1–M3, M9, M10, and M15 are package responsibilities (M10: bounded shutdown is provided by `ServerHandle::shutdown()`; dropping `ServerHandle` requests cancellation without confirming termination and remains a safety fallback). M4–M7 are application-owned Tauri/framework integration requirements that the package API cannot enforce. M8 is framework/application configuration. M11 and M14 are application requirements. M12 is required but not yet implemented.
+**Ownership note:** M1–M3, M9, M10, and the configuration allowlist/redaction portion of M15 are implemented and tested package responsibilities. M10: bounded shutdown is provided by `ServerHandle::shutdown()`; dropping `ServerHandle` requests cancellation without confirming termination and remains a safety fallback. M4–M7 are application-owned Tauri/framework integration requirements that the package API cannot enforce. M8 is framework/application configuration. M11 and M14 are application requirements and are not provided by the package. M12 is required but not implemented.
 
-**Bottom line:** The v0.1.0 security boundary is **loopback-local**. Loopback binding blocks direct remote network connections, and application-enforced WebView restrictions constrain what the WebView loads when correctly configured, but neither prevents browser-mediated requests from the user's regular browser (a remote web attacker acting through the browser, §4.2 and §5.8) nor authenticates local processes to the HTTP API. Any stronger boundary requires application-level authentication and/or framework support that does not yet exist. Package guarantees cover server lifecycle, fixed configuration, and the reviewed allowlists only; WebView/Tauri controls and authentication/CSRF remain mandatory application responsibilities.
+**Bottom line:** The v0.1.0 security boundary is **loopback-local**. Loopback binding blocks direct remote network connections, and application-enforced WebView restrictions constrain what the WebView loads when correctly configured, but neither prevents browser-mediated requests from the user's regular browser (a remote web attacker acting through the browser, §4.2 and §5.8) nor authenticates local processes to the HTTP API. Any stronger boundary requires application-level authentication and/or framework support that does not yet exist. Package guarantees cover server lifecycle, fixed configuration, and the reviewed allowlists only; WebView/Tauri controls, authentication/CSRF, and M12 sanitization remain mandatory application responsibilities or deferred work.
