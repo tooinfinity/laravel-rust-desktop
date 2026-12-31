@@ -187,15 +187,9 @@ impl std::error::Error for BootError {
 pub enum RuntimeError {
     /// The bound standard listener could not be adopted by Tauri's Tokio runtime.
     Listener(io::Error),
-    /// The Axum server returned an I/O error.
-    ///
-    /// Reserved for the planned observable task-completion/shutdown lifecycle
-    /// API; the current release does not expose the server task's result.
+    /// The Axum server returned an I/O error while serving or shutting down.
     Serve(io::Error),
-    /// The spawned server task failed, panicked, or was cancelled.
-    ///
-    /// Reserved for the planned observable task-completion/shutdown lifecycle
-    /// API; the current release does not expose the server task's result.
+    /// The spawned server task panicked or failed to join during shutdown.
     Task(tauri::Error),
     /// The server task did not terminate within the shutdown deadlines.
     ShutdownTimeout,

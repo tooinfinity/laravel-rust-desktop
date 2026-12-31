@@ -2,11 +2,13 @@ mod common;
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use laravel_rust_desktop::{DesktopConfig, DesktopServer, wait_for_ready};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 async fn http_get(addr: SocketAddr, path: &str) -> io::Result<String> {
     let mut stream = TcpStream::connect(addr).await?;
@@ -28,12 +30,19 @@ fn graceful_shutdown_drains_in_flight_request_and_closes_listener() {
             database_env: Vec::new(),
         };
 
+        let handler_started = Arc::new(Notify::new());
+        let handler_notify = Arc::clone(&handler_started);
         let server = DesktopServer::new(config)
-            .with_routing(|routing, _| {
-                routing.routes(|router| {
-                    router.get("/slow", || async {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        "slow-response"
+            .with_routing(move |routing, _| {
+                routing.routes(move |router| {
+                    let handler_notify = Arc::clone(&handler_notify);
+                    router.get("/slow", move || {
+                        let handler_notify = Arc::clone(&handler_notify);
+                        async move {
+                            handler_notify.notify_one();
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            "slow-response"
+                        }
                     });
                 });
             })
@@ -55,8 +64,11 @@ fn graceful_shutdown_drains_in_flight_request_and_closes_listener() {
                 .expect("slow request completes")
         });
 
-        // Let the request reach the slow handler.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait until the request has actually entered the slow handler before
+        // starting shutdown.
+        tokio::time::timeout(Duration::from_secs(5), handler_started.notified())
+            .await
+            .expect("slow handler should begin before shutdown");
 
         let shutdown_started = Instant::now();
         let result = server.shutdown().await;

@@ -10,7 +10,7 @@
 
 This document proposes the **smallest reasonable public API** for `laravel-rust-desktop` v0.1.0. It is the Rust-side integration layer that lets a Tauri 2 desktop app boot a Laravel Rust application over loopback HTTP and serve it to a local WebView.
 
-The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one readiness helper, and a two-type error model (`DesktopError`, `ShutdownError`). Every public item is justified by ownership, lifetime, and lifecycle concerns. This document describes the full **target v0.1.0 API**; see §1.1 for what is implemented today and which parts are deferred to a future lifecycle PR. Signatures are illustrative and subject to change.
+The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one readiness helper, and a two-type error model (`DesktopError`, `ShutdownError`). Every public item is justified by ownership, lifetime, and lifecycle concerns. This document describes the full **target v0.1.0 API**; see §1.1 for the currently implemented subset and the remaining deferred capabilities. Signatures are illustrative and subject to change.
 
 ### 1.1 Implementation status (current release)
 
@@ -142,7 +142,7 @@ impl DesktopServer {
   - `DesktopError::Runtime` — server-task and shutdown failures after the server has started (task panic, forced-cancellation timeout, drain timeout). These are runtime failures, not startup failures.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
-> **Readiness (future design):** The current release has no `wait_for_ready` helper, no `ServerHandle::shutdown()` method, and no `ShutdownError`; `start()` does not wait for readiness, and dropping the handle only requests cancellation without confirming termination. In the future target design, readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** until the caller explicitly shuts it down or drops the handle. The caller should use `server.shutdown()` to obtain a bounded, observable graceful-shutdown result. Dropping the handle is a safety fallback: its `Drop` implementation requests task cancellation; it does not wait for termination or report whether cancellation completed. Any `LogGuard` created by the package is owned by the server task, so dropping the handle cannot prematurely drop that guard while the task is still executing. This keeps the entry point deterministic.
+> **Readiness and shutdown:** `start()` does not wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** until the caller explicitly shuts it down or drops the handle. The caller should use `ServerHandle::shutdown()` to obtain a bounded, observable graceful-shutdown result (`Ok`, `ShutdownError::Server`, or `ShutdownError::Unconfirmed` retaining the still-owned handle). Dropping the handle is a safety fallback: its `Drop` implementation requests task cancellation; it does not wait for termination or report whether cancellation completed. Any `LogGuard` created by the package is owned by the server task, so dropping the handle cannot prematurely drop that guard while the task is still executing. This keeps the entry point deterministic.
 
 ### 4.3 `ServerHandle`
 
@@ -205,7 +205,7 @@ pub enum ShutdownError {
 
 ---
 
-## 5. Illustrative usage (future target design)
+## 5. Illustrative usage
 
 > **Implemented lifecycle contract:** The examples in this section use `wait_for_ready`, `ServerHandle::shutdown()`, and `ShutdownError`, which are available in this release. They illustrate the bounded startup/readiness/shutdown contract. The Tauri integration portions (WebView creation, navigation/popup guards, `tauri.conf.json` hardening) remain application-owned and are not provided by the crate API; see `docs/architecture.md` §3.3 and §9 and `docs/security.md`.
 

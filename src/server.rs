@@ -88,8 +88,9 @@ impl DesktopServer {
     /// `axum::serve(listener, router)` on Tauri's async runtime.
     ///
     /// The returned [`ServerHandle`] exposes the actual dynamically assigned
-    /// local endpoint. Startup does not poll `/up` or wait for readiness, and
-    /// bounded graceful shutdown is deferred to a later lifecycle PR.
+    /// local endpoint. Startup does not poll `/up` or wait for readiness;
+    /// readiness is checked separately with [`wait_for_ready`], and bounded
+    /// graceful shutdown is provided by [`ServerHandle::shutdown`].
     ///
     /// # Errors
     ///
@@ -162,6 +163,10 @@ impl DesktopServer {
     }
 }
 
+fn is_expected_cancellation(error: &tauri::Error) -> bool {
+    matches!(error, tauri::Error::JoinError(join_error) if join_error.is_cancelled())
+}
+
 fn spawn_guarded_task<F, G>(guard: G, task: F) -> tauri::async_runtime::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -181,9 +186,11 @@ where
 /// owned by the server task, not by this handle, so dropping the handle does
 /// not release logging while the task is still running.
 ///
-/// Bounded graceful shutdown is deferred to a later lifecycle PR. Dropping the
-/// handle only requests task cancellation through `abort()`; it cannot await
-/// or confirm termination.
+/// Bounded graceful shutdown is provided by [`ServerHandle::shutdown`], which
+/// waits for in-flight requests to drain, then forces cancellation if needed,
+/// and reports confirmed termination separately from unconfirmed termination.
+/// Dropping the handle only requests task cancellation through `abort()`; it
+/// cannot await or confirm termination.
 #[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
@@ -225,7 +232,10 @@ impl ServerHandle {
     ///
     /// The worst-case total is `2 * [`SHUTDOWN_TIMEOUT`]. A task stuck in
     /// non-yielding synchronous work may not reach a cancellation point even
-    /// after `abort()`, so cancellation cannot always be confirmed.
+    /// after `abort()`, so cancellation cannot always be confirmed. If the
+    /// task returns an I/O error, panics, or otherwise fails while being
+    /// aborted, that confirmed failure is reported through
+    /// [`ShutdownError::Server`] rather than being masked by a timeout.
     ///
     /// On success or on any error where termination is confirmed, the handle
     /// is consumed. On a double timeout, [`ShutdownError::Unconfirmed`] is
@@ -260,9 +270,9 @@ impl ServerHandle {
                     RuntimeError::Serve(error),
                 )));
             }
-            Ok(Err(_)) if self.abort_requested => {
+            Ok(Err(error)) if self.abort_requested && is_expected_cancellation(&error) => {
                 // A previous shutdown attempt already aborted the task, and it
-                // has now terminated. Confirmed cancellation is expected here.
+                // has now terminated through the expected cancellation path.
                 return Ok(());
             }
             Ok(Err(error)) => {
@@ -277,12 +287,35 @@ impl ServerHandle {
         self.abort_requested = true;
         task.abort();
         match tokio::time::timeout(timeout, &mut task).await {
-            Ok(_) => {
-                // The task terminated (cancelled, completed, or errored) after
-                // the forced abort. Termination is confirmed, but shutdown
-                // exceeded the graceful deadline.
+            Ok(Ok(Ok(()))) => {
+                // The task completed successfully after the forced abort.
+                // Termination is confirmed, but shutdown exceeded the graceful
+                // deadline.
                 Err(ShutdownError::Server(DesktopError::Runtime(
                     RuntimeError::ShutdownTimeout,
+                )))
+            }
+            Ok(Ok(Err(error))) => {
+                // The task returned an I/O error as it terminated. Preserve
+                // that failure instead of masking it with a timeout.
+                Err(ShutdownError::Server(DesktopError::Runtime(
+                    RuntimeError::Serve(error),
+                )))
+            }
+            Ok(Err(error)) if is_expected_cancellation(&error) => {
+                // The task was cancelled by the forced abort as expected.
+                // Termination is confirmed, but shutdown exceeded the graceful
+                // deadline.
+                Err(ShutdownError::Server(DesktopError::Runtime(
+                    RuntimeError::ShutdownTimeout,
+                )))
+            }
+            Ok(Err(error)) => {
+                // The task panicked or otherwise failed to join after the
+                // forced abort. Preserve the real failure instead of masking
+                // it with a timeout.
+                Err(ShutdownError::Server(DesktopError::Runtime(
+                    RuntimeError::Task(error),
                 )))
             }
             Err(_) => {
@@ -586,6 +619,72 @@ mod tests {
                 error,
                 DesktopError::Runtime(RuntimeError::Task(_))
             ));
+        });
+    }
+
+    #[test]
+    fn shutdown_preserves_serve_error_racing_with_forced_cancellation() {
+        tauri::async_runtime::block_on(async {
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let task = tauri::async_runtime::spawn(async move {
+                entered_tx.send(()).expect("signal task entry");
+                // Block past the graceful deadline without yielding so the
+                // forced abort cannot cancel the task before it returns its
+                // I/O error.
+                std::thread::sleep(Duration::from_millis(400));
+                Err::<(), io::Error>(io::Error::other("serve failed during forced shutdown"))
+            });
+            let handle = test_handle(task);
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("task entered");
+
+            let error = handle
+                .shutdown_with_timeout(Duration::from_millis(250))
+                .await
+                .unwrap_err();
+            let ShutdownError::Server(error) = error else {
+                panic!("expected confirmed server error, got: {error}");
+            };
+            let DesktopError::Runtime(RuntimeError::Serve(io_error)) = error else {
+                panic!("expected serve error, got: {error}");
+            };
+            assert_eq!(io_error.to_string(), "serve failed during forced shutdown");
+        });
+    }
+
+    #[test]
+    fn shutdown_reports_panic_racing_with_forced_cancellation() {
+        tauri::async_runtime::block_on(async {
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let task = tauri::async_runtime::spawn(async move {
+                entered_tx.send(()).expect("signal task entry");
+                // Block past the graceful deadline without yielding so the
+                // forced abort cannot cancel the task before it panics.
+                std::thread::sleep(Duration::from_millis(400));
+                panic!("server task panicked during forced shutdown");
+            });
+            let handle = test_handle(task);
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("task entered");
+
+            let error = handle
+                .shutdown_with_timeout(Duration::from_millis(250))
+                .await
+                .unwrap_err();
+            let ShutdownError::Server(error) = error else {
+                panic!("expected confirmed server error, got: {error}");
+            };
+            let DesktopError::Runtime(RuntimeError::Task(join_error)) = error else {
+                panic!("expected task error, got: {error}");
+            };
+            match join_error {
+                tauri::Error::JoinError(join_error) => {
+                    assert!(join_error.is_panic(), "expected panic join error");
+                }
+                other => panic!("expected join error, got: {other}"),
+            }
         });
     }
 
