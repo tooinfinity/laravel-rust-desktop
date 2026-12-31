@@ -2,7 +2,7 @@
 
 **Repository:** `tooinfinity/laravel-rust-desktop`
 **Branch:** `docs/define-v0-1-0-scope`
-**Status:** Design proposal — documentation only. No production code is implemented or modified by this document.
+**Status:** Target design proposal — this document itself contains no production code. See “Implementation status” below for the subset currently implemented.
 
 ---
 
@@ -10,7 +10,18 @@
 
 This document proposes the **smallest reasonable public API** for `laravel-rust-desktop` v0.1.0. It is the Rust-side integration layer that lets a Tauri 2 desktop app boot a Laravel Rust application over loopback HTTP and serve it to a local WebView.
 
-The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one readiness helper, and a two-type error model (`DesktopError`, `ShutdownError`). Every public item is justified by ownership, lifetime, and lifecycle concerns. Nothing here is implemented; signatures are illustrative and subject to change in the first implementation PR.
+The API is deliberately minimal: one configuration type, one entry point, one server-handle type, one readiness helper, and a two-type error model (`DesktopError`, `ShutdownError`). Every public item is justified by ownership, lifetime, and lifecycle concerns. This document describes the full **target v0.1.0 API**; see §1.1 for what is implemented today and which parts are deferred to a future lifecycle PR. Signatures are illustrative and subject to change.
+
+### 1.1 Implementation status (current release)
+
+The current crate implements the server-core subset of this proposal:
+
+- `DesktopConfig` validation and isolated environment construction.
+- `DesktopServer::{new, with_routing, start}` with loopback binding (`127.0.0.1:0`), dynamic `APP_URL`, and Laravel Rust construction/boot/logging.
+- `ServerHandle::{addr, base_url, origin}` for dynamic endpoint discovery, task ownership, and cancellation-on-drop (`Drop` aborts the server task and does not await or confirm termination).
+- Typed startup/runtime errors (`DesktopError`, `ConfigError`, `RuntimeError`, `BootError`); the illustrative error shapes in this document differ in places from the current implementation.
+
+**Not yet implemented (future lifecycle PR):** bounded graceful shutdown (`ServerHandle::shutdown()`, two-phase graceful drain plus forced cancellation, `ShutdownError` and `Unconfirmed` handle retention), observable server-task completion/error reporting (awaiting the task or inspecting an unexpected Axum exit through `RuntimeError::Serve` / `RuntimeError::Task`), and readiness polling (`wait_for_ready`). The current `ServerHandle` has **no** `shutdown()` method, its task `JoinHandle` is private, and there is no `ShutdownError` or `wait_for_ready`. Sections and examples below that use those APIs describe the future target design, not the current release.
 
 The crate owns the server lifecycle only. It does **not** create or manage the WebView; WebView navigation restrictions, popup denial, Tauri configuration, CSP headers, and application authentication/CSRF are mandatory **application integration requirements** (see `docs/architecture.md` §3.3 and §9; `docs/security.md` §5.4–§5.8).
 
@@ -132,9 +143,11 @@ impl DesktopServer {
   - `DesktopError::Runtime` — server-task and shutdown failures after the server has started (task panic, forced-cancellation timeout, drain timeout). These are runtime failures, not startup failures.
   - On startup failure, no `ServerHandle` is returned and nothing is left running (the `LogGuard` is dropped, no task is spawned).
 
-> **Readiness:** `start()` does **not** wait for readiness. Readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** until the caller explicitly shuts it down or drops the handle. The caller should use `server.shutdown()` to obtain a bounded, observable graceful-shutdown result. Dropping the handle is a safety fallback: its `Drop` implementation requests task cancellation; it does not wait for termination or report whether cancellation completed. Any `LogGuard` created by the package is owned by the server task, so dropping the handle cannot prematurely drop that guard while the task is still executing. This keeps the entry point deterministic.
+> **Readiness (future design):** The current release has no `wait_for_ready` helper, no `ServerHandle::shutdown()` method, and no `ShutdownError`; `start()` does not wait for readiness, and dropping the handle only requests cancellation without confirming termination. In the future target design, readiness is a separate step (`wait_for_ready`) so callers (e.g. Tauri `setup`) can decide how long to wait and what to do on timeout. **If readiness times out, the server remains running** until the caller explicitly shuts it down or drops the handle. The caller should use `server.shutdown()` to obtain a bounded, observable graceful-shutdown result. Dropping the handle is a safety fallback: its `Drop` implementation requests task cancellation; it does not wait for termination or report whether cancellation completed. Any `LogGuard` created by the package is owned by the server task, so dropping the handle cannot prematurely drop that guard while the task is still executing. This keeps the entry point deterministic.
 
 ### 4.3 `ServerHandle`
+
+> **Future shutdown API:** In the current release, `ServerHandle` exposes only `addr()`, `base_url()`, and `origin()`, and supports cancellation-on-drop. `shutdown()` and `ShutdownError` below are proposed future lifecycle design and are not implemented.
 
 ```rust
 pub struct ServerHandle { /* private fields */ }
@@ -157,7 +170,9 @@ impl ServerHandle {
   - `ShutdownError::Server(DesktopError)` — termination confirmed; server reported an error during graceful drain.
   - `ShutdownError::Unconfirmed { error, server }` — the graceful and forced wait deadlines expired; the task may still be running; `server` is the still-owned `ServerHandle` (boxed). Dropping this handle invokes the same cancellation fallback described below; it does not synchronously guarantee termination.
 
-### 4.4 `wait_for_ready`
+### 4.4 `wait_for_ready` (future design)
+
+> **Future readiness API:** `wait_for_ready` is not implemented in the current release. `start()` returns without waiting for `/up`; callers currently need to probe readiness themselves.
 
 ```rust
 pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> std::io::Result<()>;
@@ -195,7 +210,9 @@ pub enum ShutdownError {
 
 ---
 
-## 5. Illustrative usage
+## 5. Illustrative usage (future target design)
+
+> **Future design examples:** The examples in this section use `wait_for_ready`, `ServerHandle::shutdown()`, and `ShutdownError`, which are **not available in the current release**. They illustrate the proposed future lifecycle contract. With the current crate, the only shutdown control is dropping `ServerHandle`, which requests task cancellation via `abort()` without awaiting or confirming termination; the task-owned `LogGuard` remains alive until the task actually exits.
 
 The first example uses the **pre-start pattern**: resolve the Laravel runtime root and per-user data directory with a platform path provider, then start the backend before constructing the Tauri application. The resolver functions below are application-owned placeholders; they must return an absolute runtime-root path and an absolute SQLite file URL. The alternative **Tauri setup pattern** is described after the example and starts Tauri before resolving paths or starting the backend.
 
