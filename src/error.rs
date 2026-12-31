@@ -186,8 +186,14 @@ pub enum RuntimeError {
     /// The bound standard listener could not be adopted by Tauri's Tokio runtime.
     Listener(io::Error),
     /// The Axum server returned an I/O error.
+    ///
+    /// Reserved for the planned observable task-completion/shutdown lifecycle
+    /// API; the current release does not expose the server task's result.
     Serve(io::Error),
     /// The spawned server task failed, panicked, or was cancelled.
+    ///
+    /// Reserved for the planned observable task-completion/shutdown lifecycle
+    /// API; the current release does not expose the server task's result.
     Task(tauri::Error),
 }
 

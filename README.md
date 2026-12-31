@@ -41,11 +41,14 @@ The crate currently implements the loopback HTTP server core:
 
 ### Deferred / not yet implemented
 
-- **Bounded graceful shutdown:** `ServerHandle` does not yet expose a
-  `shutdown()` method, two-phase graceful drain plus forced cancellation, timed
-  shutdown, or `ShutdownError`/`Unconfirmed` handle retention. Dropping the
-  handle only aborts the task; it cannot await or confirm termination. This is
-  planned for a dedicated lifecycle PR.
+- **Bounded graceful shutdown and task observation:** `ServerHandle` does not
+  yet expose a `shutdown()` method, two-phase graceful drain plus forced
+  cancellation, timed shutdown, or `ShutdownError`/`Unconfirmed` handle
+  retention. Its server task `JoinHandle` is private, so callers also cannot
+  currently await task completion or observe an unexpected Axum exit
+  (`RuntimeError::Serve` / `RuntimeError::Task`). Dropping the handle only
+  aborts the task; it cannot await or confirm termination. These lifecycle
+  APIs are planned for a dedicated lifecycle PR.
 - **Readiness polling:** there is no `wait_for_ready` helper. `start()` returns
   after spawning the server and does not wait for `/up` readiness.
 - **Tauri integration and WebView hardening:** no setup example, navigation or
