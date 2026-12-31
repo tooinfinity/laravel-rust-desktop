@@ -18,10 +18,9 @@ The current crate implements the server-core subset of this proposal:
 
 - `DesktopConfig` validation and isolated environment construction.
 - `DesktopServer::{new, with_routing, start}` with loopback binding (`127.0.0.1:0`), dynamic `APP_URL`, and Laravel Rust construction/boot/logging.
-- `ServerHandle::{addr, base_url, origin}` for dynamic endpoint discovery, task ownership, and cancellation-on-drop (`Drop` aborts the server task and does not await or confirm termination).
-- Typed startup/runtime errors (`DesktopError`, `ConfigError`, `RuntimeError`, `BootError`); the illustrative error shapes in this document differ in places from the current implementation.
-
-**Not yet implemented (future lifecycle PR):** bounded graceful shutdown (`ServerHandle::shutdown()`, two-phase graceful drain plus forced cancellation, `ShutdownError` and `Unconfirmed` handle retention), observable server-task completion/error reporting (awaiting the task or inspecting an unexpected Axum exit through `RuntimeError::Serve` / `RuntimeError::Task`), and readiness polling (`wait_for_ready`). The current `ServerHandle` has **no** `shutdown()` method, its task `JoinHandle` is private, and there is no `ShutdownError` or `wait_for_ready`. Sections and examples below that use those APIs describe the future target design, not the current release.
+- `ServerHandle::{addr, base_url, origin}` for dynamic endpoint discovery and task ownership; `ServerHandle::shutdown()` for bounded graceful shutdown; `Drop` aborts the server task as a safety fallback but does not await or confirm termination.
+- `wait_for_ready(origin, timeout)` for polling `GET /up` until the application is serving, distinct from listener binding.
+- Typed startup/runtime errors (`DesktopError`, `ConfigError`, `RuntimeError`, `BootError`) and `ShutdownError` for confirmed versus unconfirmed shutdown outcomes; the illustrative error shapes in this document differ in places from the current implementation.
 
 The crate owns the server lifecycle only. It does **not** create or manage the WebView; WebView navigation restrictions, popup denial, Tauri configuration, CSP headers, and application authentication/CSRF are mandatory **application integration requirements** (see `docs/architecture.md` §3.3 and §9; `docs/security.md` §5.4–§5.8).
 
@@ -147,8 +146,6 @@ impl DesktopServer {
 
 ### 4.3 `ServerHandle`
 
-> **Future shutdown API:** In the current release, `ServerHandle` exposes only `addr()`, `base_url()`, and `origin()`, and supports cancellation-on-drop. `shutdown()` and `ShutdownError` below are proposed future lifecycle design and are not implemented.
-
 ```rust
 pub struct ServerHandle { /* private fields */ }
 
@@ -170,9 +167,7 @@ impl ServerHandle {
   - `ShutdownError::Server(DesktopError)` — termination confirmed; server reported an error during graceful drain.
   - `ShutdownError::Unconfirmed { error, server }` — the graceful and forced wait deadlines expired; the task may still be running; `server` is the still-owned `ServerHandle` (boxed). Dropping this handle invokes the same cancellation fallback described below; it does not synchronously guarantee termination.
 
-### 4.4 `wait_for_ready` (future design)
-
-> **Future readiness API:** `wait_for_ready` is not implemented in the current release. `start()` returns without waiting for `/up`; callers currently need to probe readiness themselves.
+### 4.4 `wait_for_ready`
 
 ```rust
 pub async fn wait_for_ready(origin: &url::Url, timeout: std::time::Duration) -> std::io::Result<()>;
@@ -212,7 +207,7 @@ pub enum ShutdownError {
 
 ## 5. Illustrative usage (future target design)
 
-> **Future design examples:** The examples in this section use `wait_for_ready`, `ServerHandle::shutdown()`, and `ShutdownError`, which are **not available in the current release**. They illustrate the proposed future lifecycle contract. With the current crate, the only shutdown control is dropping `ServerHandle`, which requests task cancellation via `abort()` without awaiting or confirming termination; the task-owned `LogGuard` remains alive until the task actually exits.
+> **Implemented lifecycle contract:** The examples in this section use `wait_for_ready`, `ServerHandle::shutdown()`, and `ShutdownError`, which are available in this release. They illustrate the bounded startup/readiness/shutdown contract. The Tauri integration portions (WebView creation, navigation/popup guards, `tauri.conf.json` hardening) remain application-owned and are not provided by the crate API; see `docs/architecture.md` §3.3 and §9 and `docs/security.md`.
 
 The first example uses the **pre-start pattern**: resolve the Laravel runtime root and per-user data directory with a platform path provider, then start the backend before constructing the Tauri application. The resolver functions below are application-owned placeholders; they must return an absolute runtime-root path and an absolute SQLite file URL. The alternative **Tauri setup pattern** is described after the example and starts Tauri before resolving paths or starting the backend.
 
@@ -393,9 +388,9 @@ match tauri::async_runtime::block_on(server.shutdown()) {
 
 ## 7. Open questions (recorded, not expanded)
 
-1. **Should `DesktopServer::start` wait for readiness internally?** The proposal keeps them separate so callers control the timeout. Counter-argument: a combined `start_and_wait` reduces misuse. Deferred to implementation PR.
+1. **Should `DesktopServer::start` wait for readiness internally?** Resolved: no. `start()` binds and spawns the server without polling `/up`; readiness is a separate step through `wait_for_ready()` so callers control the timeout. A combined `start_and_wait` remains a possible future convenience but is not required.
 2. **Should `DesktopConfig` allow overriding `APP_ENV`/`APP_DEBUG`/`LOG_LEVEL` or adding more `extra_env`/`database_env` keys?** v0.1.0 fixes security/lifecycle values and restricts inputs to the reviewed allowlists (`APP_NAME`; the Laravel Rust database connection keys). A future version may add explicit, audited override fields or extend the allowlists after review.
-3. **Default timeouts:** The POC uses `SHUTDOWN_TIMEOUT = 5s` (worst-case `10s`) and startup `10s`. Are these acceptable for all desktop platforms? Unverified on Windows/macOS.
+3. **Default timeouts:** `SHUTDOWN_TIMEOUT` is `5s` per phase (worst-case `10s` total), matching the POC. Startup/readiness timeout is caller-controlled through `wait_for_ready()`. Whether `5s` per phase is acceptable on all desktop platforms is unverified on Windows/macOS.
 4. **Multiple server instances per process:** v0.1.0 explicitly rejects a second `DesktopServer::start()` attempt in the same process, including after the first server has shut down. Laravel Rust logging installs a process-global subscriber, and its `LogGuard` lifetime cannot safely be modeled as one independent guard per concurrent server. Multiple independent desktop processes remain supported because each has its own subscriber and ephemeral port. Revisit only with a process-scoped logging owner and dedicated lifecycle tests.
 5. **Authentication hook:** No auth primitive exists in v0.1.0. A future version needs a way for applications to register middleware/auth on mutating routes — outside this crate (application responsibility) or via a Laravel Rust API that does not yet exist.
 6. **WebView integration helper:** Should a future version provide a Tauri integration helper that installs the exact-origin navigation guard and popup denial? v0.1.0 keeps WebView creation application-owned as a mandatory integration requirement (`docs/architecture.md` §9); the crate API cannot enforce it today.
