@@ -44,7 +44,7 @@ fn starts_when_an_external_logging_subscriber_is_already_installed() {
         let health = common::http_get(server.addr(), "/up");
         assert_eq!(common::status_line(&health), "HTTP/1.1 200 OK");
 
-        server.shutdown().await.expect("graceful shutdown");
+        drop(server);
         drop(external_guard);
     });
 }

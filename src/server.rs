@@ -1,4 +1,4 @@
-//! Desktop server startup, ownership, and shutdown.
+//! Desktop server startup and task ownership.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -9,7 +9,6 @@ use laravel::config::Config;
 use laravel::foundation::LoggingError;
 use laravel::routing::Routing;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use url::Url;
 
 use crate::config::DesktopConfig;
@@ -32,8 +31,8 @@ fn acquire_start_gate() -> Result<(), DesktopError> {
 /// Only one validated start attempt is permitted per process. The process-wide
 /// gate is consumed after configuration validation and before listener binding
 /// or Laravel application construction, and is never released, including after
-/// a startup failure or server shutdown. This avoids conflicting ownership of
-/// Laravel Rust's process-global logging subscriber.
+/// a startup failure or after the server handle is dropped. This avoids
+/// conflicting ownership of Laravel Rust's process-global logging subscriber.
 pub struct DesktopServer {
     config: DesktopConfig,
     routing: Vec<RoutingCallback>,
@@ -72,10 +71,11 @@ impl DesktopServer {
     /// process-wide start gate; bind `127.0.0.1:0`; build the isolated
     /// environment with the dynamic `APP_URL`; call Laravel Rust's `try_create`,
     /// `boot`, `init_logging`, and `into_router`; then spawn
-    /// `axum::serve(...).with_graceful_shutdown(...)` on Tauri's async runtime.
+    /// `axum::serve(listener, router)` on Tauri's async runtime.
     ///
     /// The returned [`ServerHandle`] exposes the actual dynamically assigned
-    /// local endpoint. Startup does not poll `/up` or wait for readiness.
+    /// local endpoint. Startup does not poll `/up` or wait for readiness, and
+    /// bounded graceful shutdown is deferred to a later lifecycle PR.
     ///
     /// # Errors
     ///
@@ -127,22 +127,14 @@ impl DesktopServer {
                 .map_err(|error| DesktopError::Runtime(RuntimeError::Listener(error)))?
         };
 
-        let (shutdown, shutdown_rx) = oneshot::channel();
         let task = spawn_guarded_task(log_guard, async move {
-            let shutdown = async move {
-                let _ = shutdown_rx.await;
-            };
-
-            laravel::axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown)
-                .await
+            laravel::axum::serve(listener, router).await
         });
 
         Ok(ServerHandle {
             addr,
             base_url,
             origin,
-            shutdown: Some(shutdown),
             task: Some(task),
         })
     }
@@ -162,16 +154,19 @@ where
 
 /// Owning handle to a running desktop HTTP server.
 ///
-/// The handle owns the server task's `JoinHandle`, shutdown sender, and abort
-/// capability. Any [`LogGuard`](laravel::foundation::LogGuard) created by
-/// `init_logging` is owned by the server task, not by this handle, so dropping
-/// the handle does not release logging while the task is still running.
+/// The handle owns the server task's `JoinHandle`. Any
+/// [`LogGuard`](laravel::foundation::LogGuard) created by `init_logging` is
+/// owned by the server task, not by this handle, so dropping the handle does
+/// not release logging while the task is still running.
+///
+/// Bounded graceful shutdown is deferred to a later lifecycle PR. Dropping the
+/// handle only requests task cancellation through `abort()`; it cannot await
+/// or confirm termination.
 #[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
     base_url: String,
     origin: Url,
-    shutdown: Option<oneshot::Sender<()>>,
     task: Option<tauri::async_runtime::JoinHandle<std::io::Result<()>>>,
 }
 
@@ -193,36 +188,6 @@ impl ServerHandle {
     pub fn origin(&self) -> &Url {
         &self.origin
     }
-
-    /// Requests graceful shutdown and waits for the server task to exit.
-    ///
-    /// Axum stops accepting new connections and drains in-flight requests
-    /// before the task exits. This minimal shutdown path has no internal
-    /// deadline; a request that never finishes can keep shutdown waiting.
-    ///
-    /// On success, the server task has exited and any package-created logging
-    /// guard has been dropped. A server or task failure is returned as
-    /// [`DesktopError::Runtime`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DesktopError::Runtime`] when the server task fails or its
-    /// termination reports a join/task error.
-    pub async fn shutdown(mut self) -> Result<(), DesktopError> {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-
-        let Some(task) = self.task.take() else {
-            return Ok(());
-        };
-
-        match task.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(DesktopError::Runtime(RuntimeError::Serve(error))),
-            Err(error) => Err(DesktopError::Runtime(RuntimeError::Task(error))),
-        }
-    }
 }
 
 impl Drop for ServerHandle {
@@ -237,22 +202,16 @@ impl Drop for ServerHandle {
 mod tests {
     use std::io;
     use std::net::SocketAddr;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, SyncSender, TryRecvError};
     use std::time::Duration;
 
-    use tokio::sync::oneshot;
     use url::Url;
 
     use super::{DesktopServer, ServerHandle, spawn_guarded_task};
     use crate::config::DesktopConfig;
-    use crate::error::{DesktopError, RuntimeError};
+    use crate::error::DesktopError;
 
-    fn test_handle(
-        shutdown: oneshot::Sender<()>,
-        task: tauri::async_runtime::JoinHandle<io::Result<()>>,
-    ) -> ServerHandle {
+    fn test_handle(task: tauri::async_runtime::JoinHandle<io::Result<()>>) -> ServerHandle {
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let base_url = format!("http://{addr}");
         let origin = Url::parse(&base_url).expect("origin URL");
@@ -261,16 +220,7 @@ mod tests {
             addr,
             base_url,
             origin,
-            shutdown: Some(shutdown),
             task: Some(task),
-        }
-    }
-
-    struct DropFlag(Arc<AtomicBool>);
-
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
         }
     }
 
@@ -315,30 +265,26 @@ mod tests {
     }
 
     #[test]
-    fn graceful_shutdown_waits_for_task_and_releases_task_owned_guard() {
-        let dropped = Arc::new(AtomicBool::new(false));
+    fn dropping_a_handle_cancels_a_pending_task_and_releases_its_guard() {
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let task = spawn_guarded_task(
+            DropNotifier(Some(dropped_tx)),
+            std::future::pending::<io::Result<()>>(),
+        );
+        let handle = test_handle(task);
 
-        tauri::async_runtime::block_on(async {
-            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-            let guard = DropFlag(Arc::clone(&dropped));
-            let task = spawn_guarded_task(guard, async move {
-                let _ = shutdown_rx.await;
-                Ok(())
-            });
-            let handle = test_handle(shutdown_tx, task);
-
-            assert!(!dropped.load(Ordering::SeqCst));
-            handle.shutdown().await.expect("graceful shutdown");
-            assert!(dropped.load(Ordering::SeqCst));
-        });
+        assert_eq!(dropped_rx.try_recv(), Err(TryRecvError::Empty));
+        drop(handle);
+        dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled task releases its task-owned guard");
     }
 
     #[test]
-    fn dropping_a_handle_aborts_the_task_and_keeps_its_guard_until_the_future_exits() {
+    fn dropping_a_handle_keeps_its_guard_until_the_task_future_exits() {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
-        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
         let mut release = ReleaseOnDrop(Some(release_tx));
 
         let task = spawn_guarded_task(DropNotifier(Some(dropped_tx)), async move {
@@ -349,7 +295,7 @@ mod tests {
             release_rx.recv().expect("wait for test release");
             Ok(())
         });
-        let handle = test_handle(shutdown_tx, task);
+        let handle = test_handle(task);
 
         entered_rx
             .recv_timeout(Duration::from_secs(5))
@@ -366,48 +312,5 @@ mod tests {
         dropped_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("guard dropped after the task exits");
-    }
-
-    #[test]
-    fn shutdown_maps_server_io_failure_to_runtime_error() {
-        tauri::async_runtime::block_on(async {
-            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-            let task = spawn_guarded_task((), async move {
-                let _ = shutdown_rx.await;
-                Err(io::Error::other("serve failed"))
-            });
-            let handle = test_handle(shutdown_tx, task);
-
-            let error = handle
-                .shutdown()
-                .await
-                .expect_err("server error must surface");
-            assert!(matches!(
-                error,
-                DesktopError::Runtime(RuntimeError::Serve(ref inner))
-                    if inner.to_string() == "serve failed"
-            ));
-            assert!(std::error::Error::source(&error).is_some());
-        });
-    }
-
-    #[test]
-    fn shutdown_maps_cancelled_task_to_runtime_error() {
-        tauri::async_runtime::block_on(async {
-            let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
-            let task =
-                spawn_guarded_task((), async { std::future::pending::<io::Result<()>>().await });
-            task.inner().abort();
-            let handle = test_handle(shutdown_tx, task);
-
-            let error = handle
-                .shutdown()
-                .await
-                .expect_err("cancelled task must surface");
-            assert!(matches!(
-                error,
-                DesktopError::Runtime(RuntimeError::Task(_))
-            ));
-        });
     }
 }

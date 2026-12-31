@@ -57,7 +57,7 @@ fn starts_serves_real_requests_and_enforces_the_process_start_gate() {
         let health = common::http_get(server.addr(), "/up");
         assert_eq!(common::status_line(&health), "HTTP/1.1 200 OK");
 
-        server.shutdown().await.expect("graceful shutdown");
+        drop(server);
 
         let error = DesktopServer::new(second_config)
             .start()

@@ -7,8 +7,9 @@
 //! - [`DesktopServer`] validates configuration, binds `127.0.0.1:0`, boots
 //!   Laravel Rust through its public APIs, and serves the resulting Axum router
 //!   on Tauri's async runtime.
-//! - [`ServerHandle`] exposes the dynamically assigned loopback endpoint and
-//!   owns graceful shutdown and cancellation controls.
+//! - [`ServerHandle`] exposes the dynamically assigned loopback endpoint, owns
+//!   the server task, and requests task cancellation when dropped. Bounded
+//!   graceful shutdown is deferred to a later lifecycle implementation.
 //! - [`DesktopError`] distinguishes configuration, binding, construction, boot,
 //!   logging, and runtime failures with typed sources.
 //!

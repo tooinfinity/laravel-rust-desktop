@@ -1,4 +1,4 @@
-//! Typed error taxonomy for desktop server startup, runtime, and shutdown.
+//! Typed error taxonomy for desktop server startup and runtime failures.
 
 use std::fmt;
 use std::io;
@@ -215,7 +215,7 @@ impl std::error::Error for RuntimeError {
     }
 }
 
-/// Errors returned while validating, starting, running, or shutting down the desktop server.
+/// Errors returned while validating, starting, or running the desktop server.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DesktopError {
