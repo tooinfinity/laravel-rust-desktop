@@ -2,7 +2,7 @@
 
 **Repository:** `tooinfinity/laravel-rust-desktop`
 **Branch:** `docs/define-v0-1-0-scope`
-**Status:** Design proposal — documentation only. No production code is implemented or modified by this document.
+**Status:** Architecture specification for the current implementation. This document contains no production code; the crate implements the server-core subset of this architecture (see §2 and `src/lib.rs`). Tauri/WebView integration remains application-owned and is not implemented by the package.
 
 ---
 
@@ -10,7 +10,7 @@
 
 This document defines the initial production architecture for `laravel-rust-desktop` v0.1.0, the Rust-side Tauri 2 integration layer for Laravel Rust desktop applications.
 
-It establishes a technically justified design baseline **before** production implementation begins. The crate currently exposes no public API (see `src/lib.rs`); this document proposes one in `docs/api-design.md` and the security model in `docs/security.md`.
+It establishes a technically justified design baseline for the crate. The crate currently implements the server-core public API (see `src/lib.rs` and `docs/api-design.md` §1.1), including the observable server lifecycle, graceful shutdown, and readiness polling; the remaining deferred capabilities are listed in §3.2 and §13. `docs/api-design.md` specifies the API and `docs/security.md` defines the security model.
 
 ### 1.1 What this document does
 
@@ -40,10 +40,10 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Readiness | `GET /up` polling detects readiness and timeouts. | Same. | Readiness under cold boot on slow hardware (Windows WebView2, macOS WKWebView). |
 | WebView startup | Tauri window loads `http://127.0.0.1:<port>` via `WebviewUrl::External`; navigation restricted to exact origin; popups denied. | **Application-owned** integration, not package API: exact-origin `on_navigation` guard, `on_new_window` deny, and Tauri hardening (§3.3, §9). | Cross-platform WebView behavior (WebKitGTK verified; WebView2/WKWebView not tested). |
 | IPC | `__TAURI_INTERNALS__.invoke("plugin:window|get_all_windows")` denied; `withGlobalTauri: false`, no capabilities. | **Application-owned** Tauri config (`withGlobalTauri: false`, empty capabilities, allowlisted commands). | Narrow command allowlist design for privileged local APIs. |
-| Shutdown | Two-phase shutdown (graceful drain + forced cancellation) with unconfirmed-handle retention. POC `ServerHandle` owns `LogGuard`; dropping an unconfirmed handle detaches the task and drops that guard. | Proposed task-owned `LogGuard` plus `Drop` cancellation fallback; this differs from the POC. | Task-owned guard retention after handle drop and cancellation-on-drop require production implementation tests; forced cutoff below framework level and DB/tick/background shutdown coordination remain unavailable. |
+| Shutdown | Two-phase shutdown (graceful drain + forced cancellation) with unconfirmed-handle retention. POC `ServerHandle` owns `LogGuard`; dropping an unconfirmed handle detaches the task and drops that guard. | Implemented task-owned `LogGuard` plus `Drop` cancellation fallback; this differs from the POC. | Task-owned guard retention, cancellation-on-drop, and shutdown outcomes are covered by package lifecycle tests; forced cutoff below framework level and DB/tick/background shutdown coordination remain unavailable. |
 | Auth / CSRF | None implemented; routes unauthenticated. | Application-level auth on mutating routes (requirement, not implementation). | Any concrete authentication mechanism. |
 
-**Bottom line:** The POC demonstrates smoke-level HTTP serve/shutdown and WebView integration only. The production architecture adopts the POC's proven HTTP mechanism (Approach A: `into_router()` + `axum::serve`). The proposed `APP_BASE_PATH` handling, process-wide single-start gate, task-owned `LogGuard`, and cancellation-on-drop behavior are design decisions, not POC-proven behavior; they require implementation and dedicated tests. Lifecycle gaps that Laravel Rust 0.6.0 public APIs cannot close remain explicit.
+**Bottom line:** The POC demonstrates smoke-level HTTP serve/shutdown and WebView integration only. The production architecture adopts the POC's proven HTTP mechanism (Approach A: `into_router()` + `axum::serve`). The `APP_BASE_PATH` handling, process-wide single-start gate, task-owned `LogGuard`, observable shutdown, and cancellation-on-drop behavior are design decisions, not POC-proven behavior; the current crate implements the server-core subset and covers it with package tests. Lifecycle gaps that Laravel Rust 0.6.0 public APIs cannot close remain explicit.
 
 ---
 
@@ -60,7 +60,7 @@ The feasibility POC at `poc/` (`laravel-rust-tauri-poc`, v0.0.0, `publish = fals
 | Construct and boot the Laravel Rust application | `laravel-rust-desktop` calls `laravel-rust` | `try_create()` → `boot()` → `init_logging()` → `into_router()`. |
 | Serve the Axum router on Tauri's Tokio runtime | `laravel-rust-desktop` | Approach A: `axum::serve` + `with_graceful_shutdown`; no second runtime. |
 | Readiness detection via `GET /up` | `laravel-rust-desktop` | Polls loopback until 200 or timeout. |
-| Own the server task and keep `LogGuard` alive for its lifetime | `laravel-rust-desktop` | Proposed task ownership; `ServerHandle` owns join/shutdown/abort controls. Explicit shutdown confirms termination; dropping a live handle requests cancellation. This ownership differs from the POC and requires production tests. |
+| Own the server task and keep `LogGuard` alive for its lifetime | `laravel-rust-desktop` | Implemented task ownership; `ServerHandle` owns the join handle and shutdown sender, and cancellation is requested through `JoinHandle::abort`. Explicit `shutdown()` confirms termination; dropping a live handle requests cancellation. This ownership differs from the POC and is covered by package tests. |
 | Graceful shutdown trigger and cleanup | `laravel-rust-desktop` (called by application on Tauri exit) | Application calls `block_on(server.shutdown())` after `app.run_return()` returns; package performs bounded shutdown. |
 | Validate and apply allowlisted application configuration | `laravel-rust-desktop` | Requires absolute `app_base_path` and sets `APP_BASE_PATH`; rejects non-allowlisted keys; supports reviewed database settings through `database_env`. |
 | Error types for startup and shutdown | `laravel-rust-desktop` | `DesktopError::{Io, Startup, Runtime}`, `ShutdownError::{Server, Unconfirmed}`, unconfirmed-handle retention. |
@@ -222,9 +222,9 @@ The POC demonstrates these controls application-side; they are not capabilities 
 
 - **Single runtime:** no `#[tokio::main]`. Startup and final shutdown use `tauri::async_runtime::block_on`; the server task uses `tauri::async_runtime::spawn`. Tauri owns the global multi-thread Tokio runtime. The package does **not** create a second Tokio runtime.
 - **Single start per process:** after validating the configuration, the package acquires a process-wide one-shot gate before listener binding or Laravel boot. It never releases that gate, including after a later startup error or shutdown. A second valid `DesktopServer::start()` attempt in the same process is rejected; a fresh process is required. This avoids multiple server handles competing over Laravel Rust's process-global tracing subscriber and `LogGuard` lifetime. Separate desktop processes remain independent.
-- **Ownership:** `ServerHandle` owns the server task `JoinHandle`, shutdown `oneshot::Sender`, and task `AbortHandle`. A `LogGuard` created by this package is moved into the server task; an `AlreadyInstalled` subscriber is externally owned and its installer must retain its own guard. The proposed task-owned guard and `Drop` cancellation behavior differ from the POC and require implementation tests. `shutdown(self)` provides observable bounded graceful shutdown.
+- **Ownership:** `ServerHandle` owns the server task `JoinHandle` and the shutdown `oneshot::Sender`; cancellation is requested through the task's `JoinHandle::abort`. A `LogGuard` created by this package is moved into the server task and dropped when the task future completes; an `AlreadyInstalled` subscriber is externally owned and its installer must retain its own guard. `shutdown(self)` provides observable bounded graceful shutdown.
 - **Tauri owns exit:** `app.run_return()` runs the event loop. On window close, `app_handle.exit`, or error, the event loop exits and the package calls `block_on(server.shutdown())`. Blocking here is safe because the event loop has already exited.
-- **Drop policy:** `ServerHandle` implements `Drop`. If the caller drops a live handle without first confirming shutdown, `Drop` requests task cancellation through its `AbortHandle`. `Drop` cannot await task termination or report success. Any `LogGuard` created by the package is task-owned, so it remains alive until the task future is actually destroyed. A non-yielding task may not observe cancellation until it yields; process termination is the only hard cutoff. Normal application exit must still call and inspect `shutdown()`.
+- **Drop policy:** `ServerHandle` implements `Drop`. If the caller drops a live handle without first confirming shutdown, `Drop` requests task cancellation through `abort()`. `Drop` cannot await task termination or report success. Any `LogGuard` created by the package is task-owned, so it remains alive until the task future is actually destroyed. A non-yielding task may not observe cancellation until it yields; process termination is the only hard cutoff. Normal application exit must still call and inspect `shutdown()`.
 
 ---
 

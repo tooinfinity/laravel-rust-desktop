@@ -35,22 +35,17 @@ The crate currently implements the loopback HTTP server core:
   installed process-global logging subscriber (`AlreadyInstalled`).
 - `ServerHandle` — exposes the dynamically assigned `addr`, `base_url`, and
   `origin`; owns the server task; keeps any package-created `LogGuard`
-  task-owned; and requests task cancellation (`abort`) when dropped.
-- Error types — `DesktopError`, `ConfigError`, `RuntimeError`, and `BootError`
-  preserve underlying error sources.
+  task-owned; and provides `shutdown()` for bounded graceful shutdown. Dropping
+  the handle requests task cancellation (`abort`) as a safety fallback but
+  cannot await or confirm termination.
+- `wait_for_ready` — polls `GET /up` until the server is ready or a bounded
+  timeout expires; distinct from listener binding.
+- Error types — `DesktopError`, `ConfigError`, `RuntimeError`, `BootError`, and
+  `ShutdownError` preserve underlying error sources and distinguish confirmed
+  from unconfirmed shutdown outcomes.
 
 ### Deferred / not yet implemented
 
-- **Bounded graceful shutdown and task observation:** `ServerHandle` does not
-  yet expose a `shutdown()` method, two-phase graceful drain plus forced
-  cancellation, timed shutdown, or `ShutdownError`/`Unconfirmed` handle
-  retention. Its server task `JoinHandle` is private, so callers also cannot
-  currently await task completion or observe an unexpected Axum exit
-  (`RuntimeError::Serve` / `RuntimeError::Task`). Dropping the handle only
-  aborts the task; it cannot await or confirm termination. These lifecycle
-  APIs are planned for a dedicated lifecycle PR.
-- **Readiness polling:** there is no `wait_for_ready` helper. `start()` returns
-  after spawning the server and does not wait for `/up` readiness.
 - **Tauri integration and WebView hardening:** no setup example, navigation or
   popup guards, CSP, or Tauri IPC allowlisting is provided; applications must
   enforce those requirements themselves.
@@ -85,9 +80,10 @@ functionality:
   and error types, with ownership, lifecycle, and error behavior for each.
 
 > **Note:** The documents describe the full target design, not all of which is
-> implemented yet. In particular, bounded shutdown and `wait_for_ready` are
-> documented there but are not currently exposed by this crate. The API and
-> behavior are subject to change.
+> implemented yet. Bounded shutdown (`ServerHandle::shutdown`), `ShutdownError`,
+> and `wait_for_ready` are implemented in this release; see the crate and module
+> documentation for their contracts. The remaining deferred capabilities and the
+> public API are subject to change.
 
 ## Feasibility POC
 

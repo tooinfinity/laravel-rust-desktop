@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use laravel::foundation::{LoggingError, StartupError};
 
+use crate::server::ServerHandle;
+
 /// A problem with the caller-supplied [`DesktopConfig`](crate::DesktopConfig).
 ///
 /// Validation errors identify configuration keys and paths, but never include
@@ -185,16 +187,12 @@ impl std::error::Error for BootError {
 pub enum RuntimeError {
     /// The bound standard listener could not be adopted by Tauri's Tokio runtime.
     Listener(io::Error),
-    /// The Axum server returned an I/O error.
-    ///
-    /// Reserved for the planned observable task-completion/shutdown lifecycle
-    /// API; the current release does not expose the server task's result.
+    /// The Axum server returned an I/O error while serving or shutting down.
     Serve(io::Error),
-    /// The spawned server task failed, panicked, or was cancelled.
-    ///
-    /// Reserved for the planned observable task-completion/shutdown lifecycle
-    /// API; the current release does not expose the server task's result.
+    /// The spawned server task panicked or failed to join during shutdown.
     Task(tauri::Error),
+    /// The server task did not terminate within the shutdown deadlines.
+    ShutdownTimeout,
 }
 
 impl fmt::Display for RuntimeError {
@@ -208,6 +206,10 @@ impl fmt::Display for RuntimeError {
             }
             Self::Serve(error) => write!(f, "HTTP server failed: {error}"),
             Self::Task(error) => write!(f, "server task failed: {error}"),
+            Self::ShutdownTimeout => write!(
+                f,
+                "server task did not terminate within the shutdown deadline"
+            ),
         }
     }
 }
@@ -217,6 +219,7 @@ impl std::error::Error for RuntimeError {
         match self {
             Self::Listener(error) | Self::Serve(error) => Some(error),
             Self::Task(error) => Some(error),
+            Self::ShutdownTimeout => None,
         }
     }
 }
@@ -290,6 +293,45 @@ impl From<BootError> for DesktopError {
 impl From<RuntimeError> for DesktopError {
     fn from(error: RuntimeError) -> Self {
         Self::Runtime(error)
+    }
+}
+
+/// Shutdown outcome reported by [`ServerHandle::shutdown`](crate::server::ServerHandle::shutdown).
+#[derive(Debug)]
+pub enum ShutdownError {
+    /// Termination was confirmed; the server reported an error during shutdown.
+    Server(DesktopError),
+    /// Both shutdown deadlines elapsed before termination could be confirmed.
+    ///
+    /// The task may still be running (for example, stuck in non-yielding
+    /// synchronous work). The caller still owns the [`ServerHandle`] and must
+    /// retain it or retry `shutdown`. Dropping the returned handle requests
+    /// cancellation but does not synchronously confirm termination.
+    Unconfirmed {
+        /// The shutdown error, typically a shutdown timeout.
+        error: DesktopError,
+        /// The still-owned server handle.
+        server: Box<ServerHandle>,
+    },
+}
+
+impl fmt::Display for ShutdownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(error) => error.fmt(f),
+            Self::Unconfirmed { error, .. } => write!(
+                f,
+                "{error}; server task termination could not be confirmed and the caller still owns the server handle"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShutdownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Server(error) | Self::Unconfirmed { error, .. } => Some(error),
+        }
     }
 }
 
