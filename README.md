@@ -4,7 +4,7 @@ Desktop integration for Laravel Rust applications using Tauri 2.
 
 > **Development status:** Early development (version `0.1.0`, unpublished).
 > This crate is not production-ready and has not been published to crates.io.
-> It contains an initial implementation of the v0.1.0 server core, while the
+> It contains the v0.1.0 server core and the Tauri lifecycle facade, while the
 > full v0.1.0 design in `docs/` is not complete yet and the public API may
 > change. The feasibility POC lives in `poc/`.
 
@@ -19,7 +19,7 @@ Laravel Rust applications.
 
 ## Current implementation
 
-The crate currently implements the loopback HTTP server core:
+The crate currently implements the loopback HTTP server core and Tauri lifecycle facade:
 
 - `DesktopConfig` — validates an absolute canonical `app_base_path`, required
   `public`/`resources`/`storage` runtime directories, and the reviewed
@@ -40,15 +40,25 @@ The crate currently implements the loopback HTTP server core:
   cannot await or confirm termination.
 - `wait_for_ready` — polls `GET /up` until the server is ready or a bounded
   timeout expires; distinct from listener binding.
-- Error types — `DesktopError`, `ConfigError`, `RuntimeError`, `BootError`, and
-  `ShutdownError` preserve underlying error sources and distinguish confirmed
-  from unconfirmed shutdown outcomes.
+- `TauriServer` — blocking lifecycle facade for synchronous Tauri lifecycle
+  locations (`main`, `setup` reached through `run_return`, and code after
+  `run_return`). `TauriServer::start` starts the core server and waits for
+  readiness on Tauri's global runtime; if readiness fails, it attempts shutdown
+  and preserves the cleanup result, including `ShutdownError::Unconfirmed` and
+  its still-owned handle. `TauriServer::shutdown` delegates to the core and
+  returns `ShutdownError` unchanged. Pre-start (before building Tauri) is the
+  recommended pattern; the `setup` pattern has additional Tauri failure paths
+  and platform validation limits documented in `docs/api-design.md`.
+- Error types — `DesktopError`, `ConfigError`, `RuntimeError`, `BootError`,
+  `ShutdownError`, and `TauriStartError` preserve underlying error sources and
+  distinguish confirmed from unconfirmed shutdown outcomes.
 
 ### Deferred / not yet implemented
 
-- **Tauri integration and WebView hardening:** no setup example, navigation or
-  popup guards, CSP, or Tauri IPC allowlisting is provided; applications must
-  enforce those requirements themselves.
+- **WebView hardening and Tauri application integration:** the lifecycle facade
+  does not create a WebView or install navigation/popup guards, CSP, or Tauri
+  IPC allowlisting. Applications must enforce those requirements themselves
+  (see `docs/architecture.md` §3.3 and §9, and `docs/security.md`).
 - **Broader v0.1.0 scope:** persistent SQLite provisioning/migrations,
   background tasks/ticks and database pool shutdown, notifications, tray,
   updater, deep links, authentication, and frontend integrations are not
@@ -77,13 +87,77 @@ functionality:
   threat model.
 - [`docs/api-design.md`](docs/api-design.md) — proposed smallest public API for
   v0.1.0: `DesktopConfig`, `DesktopServer`, `ServerHandle`, `wait_for_ready`,
-  and error types, with ownership, lifecycle, and error behavior for each.
+  `TauriServer`/`TauriStartError`, and error types, with ownership, lifecycle,
+  and error behavior for each. It documents the recommended pre-start pattern,
+  the alternative `setup` pattern, the blocking-context panic contract, and
+  explicit handling of all shutdown outcomes.
 
 > **Note:** The documents describe the full target design, not all of which is
 > implemented yet. Bounded shutdown (`ServerHandle::shutdown`), `ShutdownError`,
-> and `wait_for_ready` are implemented in this release; see the crate and module
-> documentation for their contracts. The remaining deferred capabilities and the
-> public API are subject to change.
+> `wait_for_ready`, and the `TauriServer` lifecycle facade are implemented in
+> this release; see the crate and module documentation for their contracts. The
+> remaining deferred capabilities and the public API are subject to change.
+
+## Tauri lifecycle integration
+
+Use `TauriServer` from synchronous application code. The recommended pattern is
+to resolve paths and start the server before building Tauri, publish the origin
+as read-only state, run Tauri with `run_return()`, and then shut down the server:
+
+```rust
+use std::time::Duration;
+use laravel_rust_desktop::{DesktopConfig, DesktopServer, ShutdownError, TauriServer};
+
+// Resolve and prepare the runtime root and per-user data directory first.
+let config = DesktopConfig {
+    app_base_path: absolute_runtime_root,
+    extra_env: Vec::new(),
+    database_env: Vec::new(),
+};
+let server = TauriServer::start(DesktopServer::new(config), Duration::from_secs(10))
+    .expect("server starts and becomes ready");
+
+let origin = server.origin().clone();
+// Build Tauri with read-only `origin` state and run `app.run_return(...)`.
+// Create the WebView after readiness with application-owned navigation,
+// popup, IPC, CSP, and authentication/CSRF controls.
+let exit_code = run_tauri_application(origin);
+let failure_code = if exit_code == 0 { 1 } else { exit_code };
+
+match server.shutdown() {
+    Ok(()) => std::process::exit(exit_code),
+    Err(ShutdownError::Server(error)) => {
+        // Termination is confirmed, but report the server error.
+        eprintln!("server shutdown reported an error: {error}");
+        std::process::exit(failure_code);
+    }
+    Err(ShutdownError::Unconfirmed { error, server }) => {
+        // Termination is not confirmed. Retry from this synchronous context
+        // or retain the handle until deliberate nonzero process termination;
+        // never report a clean exit.
+        eprintln!("server shutdown could not be confirmed: {error}");
+        std::mem::forget(server);
+        std::process::exit(failure_code);
+    }
+}
+```
+
+If startup fails after the server handle exists, `TauriStartError::Readiness`
+carries the same cleanup `Result<(), ShutdownError>`. Handle all three shutdown
+outcomes for `cleanup` as shown above.
+
+`TauriServer::start` and `TauriServer::shutdown` block on Tauri's global async
+runtime. Call them only from synchronous lifecycle locations, never from inside
+an active async task; doing so panics with Tokio's runtime-in-runtime error.
+Async code should use `DesktopServer::start().await`,
+`wait_for_ready(...).await`, and `ServerHandle::shutdown().await` directly.
+
+Cleanup is application-controlled: the helper attempts cleanup only for a
+readiness failure inside `TauriServer::start`; after successful startup, call
+`TauriServer::shutdown()` after `run_return()`. Dropping the facade is only an
+abort fallback. Tauri restart paths, `run()`, abrupt exits, signals, and panics
+do not return through the normal post-`run_return()` path. The facade does not
+secure local HTTP, authenticate callers, or restrict what the WebView loads.
 
 ## Feasibility POC
 
